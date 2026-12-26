@@ -2,13 +2,13 @@
 
 用語集は [CrossTalk MCP 用語集][terms] を参照。
 
-[基本要件](../requirement/APP-001_crosstalk.md) を実現するための候補を示す。通信方式、操作名、データ構造は未決定。
+[基本要件](../requirement/APP-001_crosstalk.md) を実現する試作と検討事項を示す。[起動方法と操作例](../../../../README.md) を参照。
 
 ## 接続と保存
 
 対応する要件は REQ-01、REQ-05。
 
-初期案では同一 Mac 内の常駐プロセスが SQLite への書き込みと返信待ちを管理する。stdio で起動するプロセスは要求を常駐プロセスへ中継する。これにより、別の接続からの投稿も一か所で検知できる。常駐プロセスの起動方法と停止時の再接続は検証が必要になる。
+試作では同一 Mac 内の Rust 製常駐プロセスが SQLite への書き込みと返信待ちを管理する。stdio で起動するプロセスは要求を常駐プロセスへ中継する。常駐プロセスを手動で起動し、停止後は再接続する。
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
     S --> D[(SQLite)]
 ```
 
-TCP 上では [MCP の Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) を候補とする。初期版の待受先はループバックに限定する。将来、別マシンからの接続を提供する際には認証、通信の暗号化、[宛名]の解決方法を設計する。
+TCP 上では [MCP の Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) を使う。初期版の待受先はループバックに限定する。将来、別マシンからの接続を提供する際には認証、通信の暗号化、[宛名]の解決方法を設計する。
 
 参考実装は Swift-Selena の `Sources/SwiftMCPServer.swift`（stdio）、doc-db-mcp-server の `rust/main.rs` と `cmd/docdb/main.go`（Streamable HTTP）。Rust と Go の選定では両接続方式、待機のキャンセル、SQLite を含む配布手順を比較する。
 
@@ -27,7 +27,7 @@ TCP 上では [MCP の Streamable HTTP](https://modelcontextprotocol.io/specific
 
 対応する要件は REQ-02、REQ-03、REQ-04、REQ-05。
 
-同じクライアント名でも起動ごとに別の[宛名]を割り当てる。同じ設定ディレクトリを共有する場合も、[フック]は呼び出し元の起動を識別して受信先を選ぶ。通信の再接続と新規起動を区別する方法は要検証。
+試作では各 MCP セッションの初回登録時に表示名とは独立した[宛名]を発行する。再接続時には復帰用トークンで以前の[メールボックス]を引き継げる。実際の起動とセッションの対応付け、トークンをモデルに渡さずに管理する方法は未決。試作では参加者のどちらも[スレッド]を終了でき、終了後の投稿は拒否する。
 
 | 保存対象 | 主な項目 |
 | --- | --- |
@@ -44,6 +44,8 @@ TCP 上では [MCP の Streamable HTTP](https://modelcontextprotocol.io/specific
 ## 送信側が返信を待つ方法
 
 対応する要件は REQ-07。
+
+試作ではロングポーリングを実装した。常駐プロセスが更新を購読し、保存済みの発言を確認する。投稿または終了のコミット後に待機中の処理へ通知し、各処理が参加者と対象の[スレッド]を再確認する。待機中にデータベースのロックは保持しない。
 
 待機条件は「指定した[スレッド]で、最後に確認した発言番号より後に相手の発言があること」とする。自分の投稿や別件の新着では待機を完了しない。
 

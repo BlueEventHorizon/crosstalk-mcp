@@ -1,0 +1,276 @@
+mod store;
+
+use anyhow::{Result, bail, ensure};
+use axum::Router;
+use rmcp::{
+    RoleClient, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::{Peer, RequestContext},
+    transport::{
+        StreamableHttpClientTransport, stdio,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    },
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::watch, time::Instant};
+
+struct Hub {
+    db: Mutex<Connection>,
+    changes: watch::Sender<()>,
+}
+
+enum Server {
+    Local(Arc<Hub>, Arc<Mutex<store::Session>>),
+    Relay(Peer<RoleClient>),
+}
+
+struct Spec {
+    tool: Tool,
+    fields: &'static str,
+}
+fn spec(name: &'static str, description: &'static str, fields: &'static str) -> Spec {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for field in fields.split_whitespace() {
+        let key = field.trim_end_matches('?');
+        if field == key {
+            required.push(key)
+        }
+        let schema = match key {
+            "thread" | "seq" => json!({"type":"integer","minimum":1}),
+            "after" => json!({"type":"integer","minimum":0}),
+            "timeout_ms" => json!({"type":"integer","minimum":1,"maximum":30000}),
+            _ => json!({"type":"string","minLength":1}),
+        };
+        properties.insert(key.to_string(), schema);
+    }
+    let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    Spec {
+        tool: Tool::new(name, description, schema.as_object().unwrap().clone()),
+        fields,
+    }
+}
+static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
+    vec![
+        spec(
+            "register_agent",
+            "この接続に新しい宛名を発行する。復帰用 token は他者に送らない。",
+            "name",
+        ),
+        spec(
+            "resume_agent",
+            "復帰用 token で以前の宛名を引き継ぐ。",
+            "token",
+        ),
+        spec("list_agents", "登録済みの宛名と表示名を列挙する。", ""),
+        spec(
+            "create_thread",
+            "to に宛名を指定し、件名と最初の本文を送る。",
+            "to subject body",
+        ),
+        spec(
+            "send_message",
+            "参加中のスレッドに返信する。",
+            "thread body",
+        ),
+        spec(
+            "read_thread",
+            "after より後の履歴を発言番号順に最大50件読む。",
+            "thread after?",
+        ),
+        spec(
+            "check_inbox",
+            "未読の受信一覧を最大100件取得する。",
+            "after?",
+        ),
+        spec(
+            "mark_as_read",
+            "指定したスレッドの seq までを既読にする。",
+            "thread seq",
+        ),
+        spec(
+            "wait_for_reply",
+            "after より後の相手の返信または終了を待つ。既定は10秒。",
+            "thread after timeout_ms?",
+        ),
+        spec(
+            "wait_for_inbox",
+            "未読の受信を待つ。既定は10秒。",
+            "after? timeout_ms?",
+        ),
+        spec("close_thread", "参加中のスレッドを終了する。", "thread"),
+    ]
+});
+
+fn validate(name: &str, args: &Value) -> Result<()> {
+    let Some(spec) = TOOLS.iter().find(|s| s.tool.name == name) else {
+        bail!("不明な操作です")
+    };
+    for key in args.as_object().unwrap().keys() {
+        ensure!(
+            spec.fields
+                .split_whitespace()
+                .any(|f| f.trim_end_matches('?') == key),
+            "未定義の引数です"
+        );
+    }
+    for field in spec.fields.split_whitespace() {
+        let key = field.trim_end_matches('?');
+        if key != field && args.get(key).is_none() {
+            continue;
+        }
+        let v = &args[key];
+        let ok = match key {
+            "after" => v.as_i64().is_some_and(|n| n >= 0),
+            "seq" | "thread" => v.as_i64().is_some_and(|n| n > 0),
+            "timeout_ms" => v.as_i64().is_some_and(|n| (1..=30000).contains(&n)),
+            _ => v
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536),
+        };
+        ensure!(ok, "引数が不正です: {key}");
+    }
+    Ok(())
+}
+
+impl Server {
+    async fn run(&self, req: CallToolRequestParams) -> Result<CallToolResult> {
+        let (hub, session) = match self {
+            Self::Relay(peer) => return Ok(peer.call_tool(req).await?),
+            Self::Local(h, s) => (h, s),
+        };
+        let args = Value::Object(req.arguments.unwrap_or_default());
+        validate(&req.name, &args)?;
+        let deadline =
+            Instant::now() + Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(10000));
+        // 購読後に保存済みの発言を確認し、確認と待機の隙間での通知漏れを防ぐ。
+        let mut changes = hub.changes.subscribe();
+        loop {
+            let (h, s, name, input) =
+                (hub.clone(), session.clone(), req.name.clone(), args.clone());
+            let result = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut db =
+                    h.db.lock()
+                        .map_err(|_| anyhow::anyhow!("保存処理を利用できません"))?;
+                let mut me = s
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("接続を利用できません"))?;
+                let out = store::execute(&mut db, &mut me, &name, &input)?;
+                if matches!(out, store::Outcome::Changed(_)) {
+                    h.changes.send_replace(());
+                }
+                Ok(out)
+            })
+            .await??;
+            match result {
+                store::Outcome::Changed(v) | store::Outcome::Ready(v) => {
+                    return Ok(CallToolResult::structured(v));
+                }
+                store::Outcome::Pending => {
+                    if Instant::now() >= deadline
+                        || tokio::time::timeout_at(deadline, changes.changed())
+                            .await
+                            .is_err()
+                    {
+                        return Ok(CallToolResult::structured(json!({"timeout":true})));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("crosstalk-mcp", env!("CARGO_PKG_VERSION")),
+        )
+    }
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(
+            TOOLS.iter().map(|t| t.tool.clone()).collect(),
+        ))
+    }
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        TOOLS
+            .iter()
+            .find(|t| t.tool.name == name)
+            .map(|t| t.tool.clone())
+    }
+    async fn call_tool(
+        &self,
+        req: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let result = tokio::select! {
+            r=self.run(req)=>r,
+            _=ctx.ct.cancelled()=>Err(anyhow::anyhow!("キャンセルされました")),
+        };
+        Ok(result
+            .unwrap_or_else(|e| CallToolResult::structured_error(json!({"error":e.to_string()})))
+            .into())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [mode, port, path] if mode == "http" => {
+            let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?)).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(path)?;
+            }
+            let db = Connection::open(path)?;
+            store::init(&db)?;
+            let hub = Arc::new(Hub {
+                db: Mutex::new(db),
+                changes: watch::channel(()).0,
+            });
+            let config = StreamableHttpServerConfig::default()
+                .enforce_origin_validation()
+                .with_max_request_body_bytes(512 * 1024);
+            let service: StreamableHttpService<Server, LocalSessionManager> =
+                StreamableHttpService::new(
+                    move || Ok(Server::Local(hub.clone(), Arc::default())),
+                    Default::default(),
+                    config,
+                );
+            eprintln!("http://{}/mcp", listener.local_addr()?);
+            axum::serve(listener, Router::new().route_service("/mcp", service)).await?;
+        }
+        [mode, port] if mode == "stdio" => {
+            let url = format!("http://127.0.0.1:{}/mcp", port.parse::<u16>()?);
+            let upstream = ().serve(StreamableHttpClientTransport::from_uri(url)).await?;
+            Server::Relay(upstream.peer().clone())
+                .serve(stdio())
+                .await?
+                .waiting()
+                .await?;
+            upstream.cancel().await?;
+        }
+        _ => bail!("usage: crosstalk-mcp http PORT DATABASE | stdio PORT"),
+    }
+    Ok(())
+}

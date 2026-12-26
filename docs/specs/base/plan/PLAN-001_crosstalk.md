@@ -2,7 +2,9 @@
 
 用語集は [CrossTalk MCP 用語集][terms] を参照。
 
-[基本要件](../requirement/APP-001_crosstalk.md) と [基本設計案](../design/DES-001_crosstalk.md) に対応する。返信待ちの予備試験を実施した。実機での受け入れ試験は未実施。
+[基本要件](../requirement/APP-001_crosstalk.md) と [基本設計案](../design/DES-001_crosstalk.md) に対応する。SQLite の予備試験と Rust の MCP 統合試験を実施した。実際の AI クライアントによる受け入れ試験は未実施。
+
+[MCP 統合試験](../../../../tests/mcp.rs) は `cargo test --locked --test mcp` で再現できる。stdio で1接続、Streamable HTTP で2接続を起動し、同名の受信先の分離、4発言の往復、待機のキャンセル後の返信、終了、再起動後の復帰を確認した。発言はテストプログラムが送るため、REQ-06 の自律応答の合格には含めない。
 
 ## 1. 待機中のクライアントで実行を再開できるか調べる
 

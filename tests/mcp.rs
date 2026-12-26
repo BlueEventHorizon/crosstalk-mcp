@@ -1,0 +1,214 @@
+use rmcp::{
+    RoleClient, ServiceExt,
+    model::CallToolRequestParams,
+    service::{Peer, RunningService},
+    transport::StreamableHttpClientTransport,
+};
+use serde_json::{Value, json};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_crosstalk-mcp");
+type Client = RunningService<RoleClient, ()>;
+async fn server(path: &Path) -> (Child, String) {
+    let mut child = Command::new(BIN)
+        .args(["http", "0"])
+        .arg(path)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert!(line.starts_with("http://127.0.0.1:"), "{line}");
+    (child, line.trim().to_owned())
+}
+async fn http(url: &str) -> Client {
+    ().serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
+        .await
+        .unwrap()
+}
+async fn call(client: &Peer<RoleClient>, name: &'static str, args: Value) -> Value {
+    let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+    let r = client.call_tool(req).await.unwrap();
+    let v = r.structured_content.expect("構造化応答");
+    assert_eq!(
+        r.is_error.unwrap_or_default(),
+        v.get("error").is_some(),
+        "{name}"
+    );
+    v
+}
+#[tokio::test]
+async fn round_trip() {
+    tokio::time::timeout(Duration::from_secs(25), scenario())
+        .await
+        .expect("試験時間超過");
+}
+async fn scenario() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let port = url.rsplit(':').next().unwrap().split('/').next().unwrap();
+    let mut relay = Command::new(BIN)
+        .args(["stdio", port])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let a = ().serve((relay.stdout.take().unwrap(), relay.stdin.take().unwrap())).await.unwrap();
+    let b = http(&url).await;
+    let c = http(&url).await;
+    assert_eq!(a.list_all_tools().await.unwrap().len(), 11);
+    let register = |client: &'static str| json!({"name":client});
+    let first = call(&a, "register_agent", register("Codex")).await;
+    let second = call(&b, "register_agent", register("Claude Code")).await;
+    let third = call(&c, "register_agent", register("Claude Code")).await;
+    assert!(
+        first["token"].is_string() && second["address"].is_string() && third["address"].is_string()
+    );
+    assert_ne!(second["address"], third["address"]);
+    let agents = call(&a, "list_agents", json!({})).await;
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 3);
+    assert!(!agents.to_string().contains("token"));
+    let (inbox, created) = tokio::join!(
+        call(&b, "wait_for_inbox", json!({"timeout_ms":2000})),
+        async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            call(
+                &a,
+                "create_thread",
+                json!({"to":second["address"],"subject":"設計","body":"依頼"}),
+            )
+            .await
+        }
+    );
+    let t = created["thread"].as_i64().expect("作成");
+    assert_eq!(inbox["items"][0]["thread"], t);
+    for (name, args) in [
+        (
+            "send_message",
+            json!({"thread":t,"body":"偽装","sender":second["address"]}),
+        ),
+        (
+            "wait_for_reply",
+            json!({"thread":t,"after":0,"timeout_ms":30001}),
+        ),
+        ("register_agent", json!({"name":"二重登録"})),
+    ] {
+        assert!(call(&a, name, args).await["error"].is_string());
+    }
+    let params = CallToolRequestParams::new("wait_for_reply").with_arguments(
+        json!({"thread":t,"after":created["seq"]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let pending = a
+        .send_request_with_option(
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::Request::new(params)),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    pending.cancel(None).await.unwrap();
+    assert_eq!(call(&c, "check_inbox", json!({})).await["items"], json!([]));
+    for name in ["read_thread", "send_message", "close_thread"] {
+        let mut args = json!({"thread":t});
+        if name == "send_message" {
+            args["body"] = json!("無権限");
+        }
+        assert!(call(&c, name, args).await["error"].is_string());
+    }
+    let (reply, sent) = tokio::join!(
+        call(
+            &a,
+            "wait_for_reply",
+            json!({"thread":t,"after":created["seq"],"timeout_ms":2000})
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            call(&b, "send_message", json!({"thread":t,"body":"質問"})).await
+        }
+    );
+    assert_eq!(reply["messages"][0]["body"], "質問");
+    assert_eq!(reply["messages"][0]["seq"], sent["seq"]);
+    let extra = call(&a, "send_message", json!({"thread":t,"body":"補足"})).await;
+    assert_eq!(
+        call(&b, "mark_as_read", json!({"thread":t,"seq":created["seq"]})).await["ok"],
+        true
+    );
+    let unread = call(&b, "check_inbox", json!({})).await;
+    assert_eq!(unread["items"].as_array().unwrap().len(), 1);
+    assert_eq!(unread["items"][0]["seq"], extra["seq"]);
+    assert_eq!(
+        call(
+            &a,
+            "wait_for_reply",
+            json!({"thread":t,"after":sent["seq"],"timeout_ms":20})
+        )
+        .await["timeout"],
+        true
+    );
+    let result = call(&b, "send_message", json!({"thread":t,"body":"結果"})).await;
+    assert_eq!(
+        call(
+            &a,
+            "wait_for_reply",
+            json!({"thread":t,"after":extra["seq"]})
+        )
+        .await["messages"][0]["body"],
+        "結果"
+    );
+    assert_eq!(
+        call(&a, "close_thread", json!({"thread":t})).await["closed"],
+        true
+    );
+    assert_eq!(
+        call(
+            &b,
+            "wait_for_reply",
+            json!({"thread":t,"after":result["seq"]})
+        )
+        .await["closed"],
+        true
+    );
+    assert!(
+        call(&b, "send_message", json!({"thread":t,"body":"終了後"})).await["error"].is_string()
+    );
+    let other = call(
+        &b,
+        "create_thread",
+        json!({"to":first["address"],"subject":"別件","body":"別件"}),
+    )
+    .await;
+    assert_ne!(other["thread"], t);
+    assert_eq!(
+        call(&a, "check_inbox", json!({})).await["items"][2]["thread"],
+        other["thread"]
+    );
+    a.cancel().await.unwrap();
+    b.cancel().await.unwrap();
+    c.cancel().await.unwrap();
+    relay.kill().await.unwrap();
+    hub.kill().await.unwrap();
+    let (mut hub, url) = server(&db).await;
+    let resumed = http(&url).await;
+    assert!(call(&resumed, "resume_agent", json!({"token":"invalid"})).await["error"].is_string());
+    let restored = call(&resumed, "resume_agent", json!({"token":first["token"]})).await;
+    assert_eq!(restored["address"], first["address"]);
+    let history = call(&resumed, "read_thread", json!({"thread":t})).await;
+    assert_eq!(history["closed"], true);
+    assert_eq!(history["messages"].as_array().unwrap().len(), 4);
+    resumed.cancel().await.unwrap();
+    hub.kill().await.unwrap();
+    std::fs::remove_file(db).unwrap();
+}
