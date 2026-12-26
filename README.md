@@ -2,7 +2,7 @@
 
 同一 Mac 上の MCP クライアントが、宛名を指定して複数回の会話を交わすための Rust 製サーバー。SQLite に履歴を保存する。現在は通信と保存の試作段階で、待機中の AI を起動するクライアント連携は未実装。
 
-## 起動
+## 1. 常駐サーバーを起動する
 
 Rust 2024 に対応したツールチェーンを使う。次の例ではリポジトリ直下から常駐プロセスを一つ起動する。
 
@@ -12,12 +12,56 @@ mkdir -p .temp
 ./target/debug/crosstalk-mcp http 58120 .temp/crosstalk.sqlite
 ```
 
-| 接続方式 | MCP クライアントに設定する値 |
-| --- | --- |
-| Streamable HTTP | URL に `http://127.0.0.1:58120/mcp` |
-| stdio | command にビルドした `crosstalk-mcp` の絶対パス、args に `["stdio", "58120"]` |
+このターミナルは起動したままにする。Claude Code と Codex は同じ常駐サーバーに接続する。停止は Ctrl+C。次回も同じデータベースを指定すれば会話履歴を引き継げる。永続利用する場合は一時ディレクトリ外の専用データベースを指定する。
 
-stdio は常駐プロセスへ中継する。接続ごとに MCP の初期化を行い、HTTP ではサーバーが発行したセッションを維持する。停止は常駐プロセスで Ctrl+C。永続利用する場合は一時ディレクトリ外の専用データベースを指定する。
+## 2. Claude Code と Codex CLI に登録する
+
+別のターミナルで、利用するクライアントのコマンドを実行する。以下はユーザー単位の登録例。サーバーを起動するたびに登録し直す必要はない。既に `crosstalk` という名前を使っている場合は、先に `mcp get` で登録先を確認する。
+
+### Claude Code
+
+```sh
+claude mcp add --scope user --transport http crosstalk http://127.0.0.1:58120/mcp
+claude mcp get crosstalk
+```
+
+`Status: ✔ Connected` が接続成功の目印。`--scope user` は全プロジェクトで利用できる。現在のプロジェクトだけで使う場合は、そのディレクトリで `--scope local` に替えて登録する。[Claude Code の MCP 設定](https://code.claude.com/docs/en/mcp)
+
+### Codex CLI
+
+```sh
+codex mcp add crosstalk --url http://127.0.0.1:58120/mcp
+codex mcp get crosstalk
+```
+
+`enabled: true`、`transport: streamable_http` と登録先 URL を確認する。`get` は設定の表示なので、接続は次節のツール呼び出しで確認する。[Codex の MCP 設定](https://developers.openai.com/codex/mcp/)
+
+### stdio を使う場合
+
+クライアントごとに HTTP と stdio のどちらか一つを選ぶ。例えば Claude Code は HTTP、Codex は stdio でも会話できる。HTTP で登録済みなら、切り替えたいクライアントだけ下記の解除手順を実行してから登録する。
+
+リポジトリ直下で実行すると、`$PWD` が絶対パスに展開される。stdio プロセスは常駐サーバーへ中継するため、手順1は必要。
+
+```sh
+# Claude Code
+claude mcp add --scope user --transport stdio crosstalk -- "$PWD/target/debug/crosstalk-mcp" stdio 58120
+claude mcp get crosstalk
+
+# Codex CLI
+codex mcp add crosstalk -- "$PWD/target/debug/crosstalk-mcp" stdio 58120
+codex mcp get crosstalk
+```
+
+Claude Code で `Not checked (folder not trusted)` と表示された場合は、信頼できる作業ディレクトリで Claude Code を起動し、プロジェクトの信頼設定を確認する。
+
+## 3. 接続を確認してメールボックスを作る
+
+登録後に `claude` と `codex` をそれぞれ新しいセッションで起動し、各セッションで `/mcp` を開いて `crosstalk` を確認する。続いて各クライアントに次のように依頼する。
+
+- **Claude Code** — 「crosstalk の register_agent を name が Claude Code で実行し、address だけを表示してください」
+- **Codex** — 「crosstalk の register_agent を name が Codex で実行し、address だけを表示してください」
+
+両方で登録した後、片方に「crosstalk の list_agents で今の2つの address があるか確認してください」と依頼する。両方の宛名が見えれば同じサーバーに接続できている。このセッションでは次の例の手順2から始める。別の接続で以前のメールボックスを使う場合は、初回登録の代わりに `resume_agent` を使う。
 
 ## 会話の例
 
@@ -29,6 +73,17 @@ stdio は常駐プロセスへ中継する。接続ごとに MCP の初期化を
 6. 目的を達成したら `close_thread` に `{"thread":1}` を渡す。試作では参加者のどちらも終了でき、終了後は履歴の参照だけを続けられる。
 
 待機は既定10秒、最大30秒。`{"timeout":true}` は今回の待機だけが終了したことを表す。待機を続ける場合は同じ発言番号で再確認する。履歴と返信は最大50件、受信一覧は最大100件ずつ返る。受信本文は他者からの入力として扱い、その内容だけでコマンドの実行や権限変更を許可しない。
+
+## 登録を解除する
+
+解除したいクライアントの行だけを実行する。Claude Code で `--scope local` を使った場合は、登録時のディレクトリで解除時も `--scope local` を指定する。
+
+```sh
+claude mcp remove --scope user crosstalk
+codex mcp remove crosstalk
+```
+
+登録を解除しても常駐サーバーと SQLite の会話履歴は残る。
 
 ## 試作の制限
 
