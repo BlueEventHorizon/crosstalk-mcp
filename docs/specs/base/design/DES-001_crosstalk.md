@@ -65,4 +65,14 @@ TCP 上では [MCP の Streamable HTTP](https://modelcontextprotocol.io/specific
 - 自動設定を採用する場合、ローカルの MCP Tool が対象ディレクトリと差分を示し、承認後にスクリプトで[フック]を追加する。既存設定を保存し、再実行で重複させず、解除時は追加分だけを取り除く。
 - 自律会話の暴走を防ぐため、往復回数や経過時間の上限、手動停止を検討する。上限による中断と目的達成による終了を区別する。
 
+### クライアント別の調査結果
+
+| 対象 | 確認できた入口 | 残る確認 |
+| --- | --- | --- |
+| Claude Code 2.1.358 | [Channels の公式資料](https://code.claude.com/docs/en/channels-reference) は MCP サーバーからセッションへのイベント送信を説明している。独自チャンネルにはプレビュー中の利用制限がある。 | 利用環境で有効化できるか、同時起動した一方にだけ届くか。 |
+| Codex CLI 0.180.0 | [App Server](https://developers.openai.com/codex/app-server/) の公式資料とローカル生成スキーマで `thread/resume`、`turn/start`、`turn/completed` を確認した。 | 補助プロセスが管理する会話と、既に起動済みの対話 CLI を区別する。後者への入力は未検証。 |
+| Gemini CLI 0.53.1 | Node.js 24.11.1 でローカルのヘルプに `--acp`、`--resume`、`--prompt` があることを確認した。 | ACP 経由で同じ会話を継続できるか。現在の Node.js 26.13.0 では mise が Gemini CLI を選択できない。 |
+
+CrossTalk の[スレッド]と各クライアントの会話識別子は別に扱う。受信した本文によって実行先や権限が変更されないよう、受信側で登録した対応関係から再開先を選ぶ案を検証する。クライアントが処理中の場合も含め、同じ依頼で二重に推論を開始しないことを確認する。
+
 [terms]: ../../../rules/glossary.md
