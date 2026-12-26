@@ -48,6 +48,8 @@ fn spec(name: &'static str, description: &'static str, fields: &'static str) -> 
         }
         let schema = match key {
             "thread" | "seq" => json!({"type":"integer","minimum":1}),
+            "before" => json!({"type":"integer","minimum":1}),
+            "unique" => json!({"type":"boolean"}),
             "after" => json!({"type":"integer","minimum":0}),
             "timeout_ms" => json!({"type":"integer","minimum":1,"maximum":30000}),
             _ => json!({"type":"string","minLength":1}),
@@ -62,10 +64,16 @@ fn spec(name: &'static str, description: &'static str, fields: &'static str) -> 
 }
 static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     vec![
+        spec("whoami", "現在の接続の登録状態と自分の宛名を確認する。", ""),
+        spec(
+            "check_name",
+            "候補名の空き状況を確認する。予約はしない。",
+            "name",
+        ),
         spec(
             "register_agent",
-            "この接続に新しい宛名を発行する。復帰用 token は他者に送らない。",
-            "name",
+            "承認を得た名前を unique=true で予約して登録する。復帰用 token は他者に送らない。",
+            "name unique?",
         ),
         spec(
             "resume_agent",
@@ -73,6 +81,11 @@ static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             "token",
         ),
         spec("list_agents", "登録済みの宛名と表示名を列挙する。", ""),
+        spec(
+            "list_threads",
+            "既読・終了済みを含む参加履歴を作成順の新しい方から50件取得する。続きは next_before を before に渡す。",
+            "before?",
+        ),
         spec(
             "create_thread",
             "to に宛名を指定し、件名と最初の本文を送る。",
@@ -132,7 +145,8 @@ fn validate(name: &str, args: &Value) -> Result<()> {
         let v = &args[key];
         let ok = match key {
             "after" => v.as_i64().is_some_and(|n| n >= 0),
-            "seq" | "thread" => v.as_i64().is_some_and(|n| n > 0),
+            "seq" | "thread" | "before" => v.as_i64().is_some_and(|n| n > 0),
+            "unique" => v.is_boolean(),
             "timeout_ms" => v.as_i64().is_some_and(|n| (1..=30000).contains(&n)),
             _ => v
                 .as_str()

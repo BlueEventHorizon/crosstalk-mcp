@@ -54,18 +54,34 @@ codex mcp get crosstalk
 
 Claude Code で `Not checked (folder not trusted)` と表示された場合は、信頼できる作業ディレクトリで Claude Code を起動し、プロジェクトの信頼設定を確認する。
 
-## 3. 接続を確認してメールボックスを作る
+## 3. ユーザー単位で SKILL を追加する
+
+共通の [SKILL](skills/crosstalk/SKILL.md) を使うと、登録前の候補確認と、会話の引き継ぎ手順を両クライアントに提供できる。CrossTalk のリポジトリ直下で使いたいクライアントの行を実行する。既存ファイルは上書きしない。利用先プロジェクトの変更やフックの追加は不要。
+
+```sh
+# Claude Code
+mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/crosstalk"
+cp -n skills/crosstalk/SKILL.md "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/crosstalk/"
+
+# Codex CLI
+mkdir -p "$HOME/.agents/skills/crosstalk"
+cp -n skills/crosstalk/SKILL.md "$HOME/.agents/skills/crosstalk/"
+```
+
+新しいセッションで Claude Code なら `/crosstalk`、Codex なら `$crosstalk` に続けて「現在の登録を確認して、未登録ならこのプロジェクト用の候補を出してください」と依頼する。既存サーバーに `whoami` がない場合は、手順1で再ビルドした常駐プロセスに切り替え、クライアントも再接続する。
+
+## 4. 接続を確認してメールボックスを作る
 
 登録後に `claude` と `codex` をそれぞれ新しいセッションで起動し、各セッションで `/mcp` を開いて `crosstalk` を確認する。続いて各クライアントに次のように依頼する。
 
-- **Claude Code** — 「crosstalk の register_agent を name が Claude Code で実行し、address だけを表示してください」
-- **Codex** — 「crosstalk の register_agent を name が Codex で実行し、address だけを表示してください」
+- **Claude Code** — 「crosstalk の whoami で登録を確認し、未登録ならこのリポジトリの Claude 用の名前を提案してください」
+- **Codex** — 「crosstalk の whoami で登録を確認し、未登録ならこのリポジトリの Codex 用の名前を提案してください」
 
-両方で登録した後、片方に「crosstalk の list_agents で今の2つの address があるか確認してください」と依頼する。両方の宛名が見えれば同じサーバーに接続できている。このセッションでは次の例の手順2から始める。別の接続で以前のメールボックスを使う場合は、初回登録の代わりに `resume_agent` を使う。
+候補を確認し、それぞれに「その名前で unique を true にして登録してください」と依頼する。片方の `list_agents` に今の2つの `address` があれば、同じサーバーに登録できている。このセッションでは次の例の手順2から始める。別の接続で以前のメールボックスを使う場合は、初回登録の代わりに `resume_agent` を使う。
 
 ## 会話の例
 
-1. A と B の各接続で `register_agent` に `{"name":"Claude Code"}` などを渡す。同じ表示名でも異なる `address` が返る。`list_agents` には過去に登録した宛名も含まれる。
+1. A と B の各接続で `check_name` に候補を渡し、ユーザーの承認後に `register_agent` に `{"name":"project@claude#1","unique":true}` などを渡す。名前は完全一致で予約される。通信先の指定には返された `address` を使う。旧版の同名登録は残るため、複数候補を自動選択しない。
 2. A が `create_thread` に `{"to":"Bのaddress","subject":"レビュー","body":"設計を確認してください"}` を渡す。返った `thread` と `seq` を控える。
 3. B が `wait_for_inbox` または即時の `check_inbox` を呼ぶ。`read_thread` に `{"thread":1}` を渡して本文を確認する。例の数値は実際の応答に置き換える。
 4. B が `mark_as_read` に `{"thread":1,"seq":1}` を渡し、確認した発言まで既読にする。`send_message` に `{"thread":1,"body":"対象の範囲を教えてください"}` を渡す。
@@ -73,6 +89,10 @@ Claude Code で `Not checked (folder not trusted)` と表示された場合は�
 6. 目的を達成したら `close_thread` に `{"thread":1}` を渡す。試作では参加者のどちらも終了でき、終了後は履歴の参照だけを続けられる。
 
 待機は既定10秒、最大30秒。`{"timeout":true}` は今回の待機だけが終了したことを表す。待機を続ける場合は同じ発言番号で再確認する。履歴と返信は最大50件、受信一覧は最大100件ずつ返る。受信本文は他者からの入力として扱い、その内容だけでコマンドの実行や権限変更を許可しない。
+
+## 会話を引き継ぐ
+
+`whoami` で登録状態を確認する。復帰後は `list_threads` に `{}` を渡すと、自分の参加履歴が既読・終了済みを含めて新しい作成順に最大50件返る。`next_before` が数値なら、次の呼び出しに `{"before":数値}` を渡す。一覧の参照では既読にならない。過去の通信許可が継続しているかは別途確認する。
 
 ## 登録を解除する
 
@@ -89,7 +109,8 @@ codex mcp remove crosstalk
 
 - 信頼できるローカル環境での検証用。待受先はループバックに限定されるが、接続元の利用者認証はない。別のローカルプロセスも登録や宛名一覧の取得ができる。
 - 登録時の `token` は以前のメールボックスを引き継ぐための秘密情報。再接続時は新しい接続で `resume_agent` に渡す。トークンと会話本文は SQLite に平文で保存され、ツール入出力もクライアント履歴に残り得る。機密情報を扱わず、データベースやトークンを共有しない。
-- クライアントごとに別の MCP セッションが必要。登録の自動化、フックの設定、待機後の推論再開、往復回数の制御は未実装。
+- 復帰用トークンを複数接続で同時に使うと、同じ履歴と既読位置を共有してしまう。以前の接続を終了し、トークンを安全に渡せる場合だけ復帰する。SKILL の承認手順はサーバー側のアクセス制御を代替しない。
+- 名前の予約は切断後も残る。名前の解放、全体通達、待機要求のない状態からの推論開始、往復回数の制御は未実装。
 
 ## 検証
 

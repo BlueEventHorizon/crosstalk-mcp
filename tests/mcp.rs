@@ -66,7 +66,40 @@ async fn scenario() {
     let a = ().serve((relay.stdout.take().unwrap(), relay.stdin.take().unwrap())).await.unwrap();
     let b = http(&url).await;
     let c = http(&url).await;
-    assert_eq!(a.list_all_tools().await.unwrap().len(), 11);
+    assert_eq!(a.list_all_tools().await.unwrap().len(), 14);
+    assert_eq!(
+        call(&a, "whoami", json!({})).await,
+        json!({"registered":false})
+    );
+    assert!(call(&a, "list_threads", json!({})).await["error"].is_string());
+    let x = http(&url).await;
+    let y = http(&url).await;
+    let candidate = json!({"name":"repo@codex#1","unique":true});
+    assert_eq!(
+        call(&x, "check_name", json!({"name":"repo@codex#1"})).await["available"],
+        true
+    );
+    let (p, q) = tokio::join!(
+        call(&x, "register_agent", candidate.clone()),
+        call(&y, "register_agent", candidate)
+    );
+    assert_ne!(p["address"].is_string(), q["address"].is_string());
+    let loser = if p["address"].is_string() { &y } else { &x };
+    assert_eq!(call(loser, "whoami", json!({})).await["registered"], false);
+    assert!(
+        call(loser, "register_agent", json!({"name":"repo@codex#1"})).await["error"].is_string()
+    );
+    assert!(
+        call(
+            loser,
+            "register_agent",
+            json!({"name":"repo@codex#2","unique":true})
+        )
+        .await["address"]
+            .is_string()
+    );
+    x.cancel().await.unwrap();
+    y.cancel().await.unwrap();
     let register = |client: &'static str| json!({"name":client});
     let first = call(&a, "register_agent", register("Codex")).await;
     let second = call(&b, "register_agent", register("Claude Code")).await;
@@ -76,7 +109,7 @@ async fn scenario() {
     );
     assert_ne!(second["address"], third["address"]);
     let agents = call(&a, "list_agents", json!({})).await;
-    assert_eq!(agents["agents"].as_array().unwrap().len(), 3);
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 5);
     assert!(!agents.to_string().contains("token"));
     let (inbox, created) = tokio::join!(
         call(&b, "wait_for_inbox", json!({"timeout_ms":2000})),
@@ -205,6 +238,16 @@ async fn scenario() {
     assert!(call(&resumed, "resume_agent", json!({"token":"invalid"})).await["error"].is_string());
     let restored = call(&resumed, "resume_agent", json!({"token":first["token"]})).await;
     assert_eq!(restored["address"], first["address"]);
+    let me = call(&resumed, "whoami", json!({})).await;
+    assert_eq!(
+        me,
+        json!({"registered":true,"name":"Codex","address":first["address"]})
+    );
+    let list = call(&resumed, "list_threads", json!({})).await;
+    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(list["threads"][1]["closed"], true);
+    assert_eq!(list["threads"][1]["peer"]["address"], second["address"]);
+    assert_eq!(list["threads"][1]["thread"], t);
     let history = call(&resumed, "read_thread", json!({"thread":t})).await;
     assert_eq!(history["closed"], true);
     assert_eq!(history["messages"].as_array().unwrap().len(), 4);

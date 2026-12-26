@@ -9,6 +9,8 @@ pub fn init(db: &Connection) -> Result<()> {
         PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS agents(
             address TEXT PRIMARY KEY, name TEXT NOT NULL, secret TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS reserved_names(
+            name TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE REFERENCES agents);
         CREATE TABLE IF NOT EXISTS threads(
             id INTEGER PRIMARY KEY, a TEXT NOT NULL REFERENCES agents,
             b TEXT NOT NULL REFERENCES agents, subject TEXT NOT NULL,
@@ -36,6 +38,42 @@ pub enum Outcome {
     Pending,
 }
 
+fn available(db: &Connection, label: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE name=?)",
+        [label],
+        |r| r.get(0),
+    )?)
+}
+
+fn thread_list(db: &Connection, me: &str, before: Option<i64>) -> Result<Value> {
+    // 更新される発言時刻でなく、作成後に変わらない番号でページを区切る。
+    let mut query = db.prepare(
+        "SELECT t.id,t.subject,t.closed,p.address,p.name,
+            (SELECT max(seq) FROM messages WHERE thread=t.id),
+            (SELECT count(*) FROM messages
+             WHERE thread=t.id AND seq>coalesce(r.seen,0) AND sender<>?1)
+         FROM threads t
+         JOIN agents p ON p.address=CASE WHEN t.a=?1 THEN t.b ELSE t.a END
+         LEFT JOIN receipts r ON r.agent=?1 AND r.thread=t.id
+         WHERE ?1 IN (t.a,t.b) AND (?2 IS NULL OR t.id<?2)
+         ORDER BY t.id DESC LIMIT 51",
+    )?;
+    let mut threads = query
+        .query_map(params![me, before], |r| {
+            Ok(json!({
+                "thread":r.get::<_,i64>(0)?,"subject":r.get::<_,String>(1)?,
+                "closed":r.get::<_,bool>(2)?,
+                "peer":{"address":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?},
+                "last_seq":r.get::<_,i64>(5)?,"unread":r.get::<_,i64>(6)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = (threads.len() > 50).then(|| threads[49]["thread"].clone());
+    threads.truncate(50);
+    Ok(json!({"threads":threads,"next_before":next}))
+}
+
 pub fn execute(
     db: &mut Connection,
     session: &mut Session,
@@ -53,17 +91,56 @@ pub fn execute(
         );
         Ok(value)
     };
+    if name == "whoami" {
+        let Some(me) = &session.address else {
+            return Ok(Ready(json!({"registered":false})));
+        };
+        let label: String = db.query_row("SELECT name FROM agents WHERE address=?", [me], |r| {
+            r.get(0)
+        })?;
+        return Ok(Ready(json!({"registered":true,"address":me,"name":label})));
+    }
+    if matches!(name, "check_name" | "register_agent") {
+        let label = text("name")?;
+        ensure!(
+            label.len() <= 128
+                && label == label.trim()
+                && !label.contains(['/', '\\'])
+                && !label.chars().any(char::is_control),
+            "名前は前後の空白・パス区切り・制御文字を除く128バイト以内で指定してください"
+        );
+        if name == "check_name" {
+            return Ok(Ready(json!({"available":available(db,label)?})));
+        }
+    }
     if name == "register_agent" || name == "resume_agent" {
         ensure!(session.address.is_none(), "この接続は登録済みです");
         let (address, secret) = if name == "register_agent" {
             let label = text("name")?;
-            ensure!(label.len() <= 128, "表示名が長すぎます");
+            let unique = args["unique"].as_bool().unwrap_or(false);
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let reserved: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reserved_names WHERE name=?)",
+                [label],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !reserved && (!unique || available(&tx, label)?),
+                "この名前は使用中です。別の候補を確認してください"
+            );
             let address = Uuid::new_v4().to_string();
             let secret = Uuid::new_v4().to_string();
-            db.execute(
+            tx.execute(
                 "INSERT INTO agents VALUES(?,?,?)",
                 params![address, label, secret],
             )?;
+            if unique {
+                tx.execute(
+                    "INSERT INTO reserved_names(name,address) VALUES(?,?)",
+                    params![label, address],
+                )?;
+            }
+            tx.commit()?;
             (address, secret)
         } else {
             let secret = text("token")?;
@@ -83,6 +160,9 @@ pub fn execute(
     let Some(me) = session.address.as_deref() else {
         bail!("先に register_agent または resume_agent を実行してください")
     };
+    if name == "list_threads" {
+        return Ok(Ready(thread_list(db, me, args["before"].as_i64())?));
+    }
     if name == "list_agents" {
         let mut q = db.prepare("SELECT address,name FROM agents ORDER BY rowid")?;
         let agents = q
@@ -196,6 +276,69 @@ mod tests {
                 address: Some("b".into()),
             },
         )
+    }
+
+    #[test]
+    fn existing_names_survive_upgrade() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE agents(address TEXT PRIMARY KEY,name TEXT NOT NULL,secret TEXT NOT NULL UNIQUE);
+            INSERT INTO agents VALUES('a','same','one'),('b','same','two');").unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        let mut s = Session::default();
+        assert!(!available(&db, "same").unwrap());
+        assert!(
+            execute(
+                &mut db,
+                &mut s,
+                "register_agent",
+                &json!({"name":"same","unique":true})
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &mut db,
+                &mut s,
+                "register_agent",
+                &json!({"name":"/private/repo"})
+            )
+            .is_err()
+        );
+        assert!(s.address.is_none());
+        execute(&mut db, &mut s, "resume_agent", &json!({"token":"two"})).unwrap();
+        assert_eq!(s.address.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn history_is_private_paginated_and_read_only() {
+        let (mut db, mut a, mut b) = fixture();
+        for i in 1..=51 {
+            execute(
+                &mut db,
+                &mut a,
+                "create_thread",
+                &json!({"subject":i.to_string(),"body":"test","to":"b"}),
+            )
+            .unwrap();
+        }
+        execute(
+            &mut db,
+            &mut b,
+            "mark_as_read",
+            &json!({"thread":50,"seq":50}),
+        )
+        .unwrap();
+        let first = thread_list(&db, "b", None).unwrap();
+        assert_eq!(first["threads"].as_array().unwrap().len(), 50);
+        assert_eq!(first["threads"][0]["unread"], 1);
+        assert_eq!(first["threads"][1]["unread"], 0);
+        assert_eq!(first["next_before"], 2);
+        let last = thread_list(&db, "b", Some(2)).unwrap();
+        assert_eq!(last["threads"][0]["thread"], 1);
+        assert!(last["next_before"].is_null());
+        assert_eq!(thread_list(&db, "b", None).unwrap(), first);
+        assert_eq!(thread_list(&db, "c", None).unwrap()["threads"], json!([]));
     }
 
     #[test]
