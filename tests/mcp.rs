@@ -98,8 +98,31 @@ async fn scenario() {
         .await["address"]
             .is_string()
     );
+    let filter = json!({"project":"REPO","agent":"codex","query":"#1","status":"online"});
+    let preview = call(&a, "list_agents", filter.clone()).await;
+    assert_eq!(
+        preview,
+        json!({"agents":[{"name":"repo@codex#1","status":"online"}]})
+    );
+    assert!(call(&a, "list_agents", json!({"status":"invalid"})).await["error"].is_string());
     x.cancel().await.unwrap();
     y.cancel().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = call(
+                &a,
+                "list_agents",
+                json!({"project":"repo","status":"offline"}),
+            )
+            .await;
+            if result["agents"].as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("MCP セッション終了後もオンラインです");
     let register = |client: &'static str| json!({"name":client});
     let first = call(&a, "register_agent", register("Codex")).await;
     let second = call(&b, "register_agent", register("Claude Code")).await;
@@ -110,6 +133,20 @@ async fn scenario() {
     assert_ne!(second["address"], third["address"]);
     let agents = call(&a, "list_agents", json!({})).await;
     assert_eq!(agents["agents"].as_array().unwrap().len(), 5);
+    let mine = call(
+        &b,
+        "list_agents",
+        json!({"agent":"codex","status":"online"}),
+    )
+    .await;
+    assert_eq!(
+        mine["agents"],
+        json!([{"name":"Codex","address":first["address"],"status":"online","is_self":false}])
+    );
+    assert_eq!(
+        call(&a, "list_agents", json!({"query":"Claude","role":"tester"})).await["agents"],
+        json!([])
+    );
     assert!(!agents.to_string().contains("token"));
     let (inbox, created) = tokio::join!(
         call(&b, "wait_for_inbox", json!({"timeout_ms":2000})),
@@ -235,9 +272,17 @@ async fn scenario() {
     hub.kill().await.unwrap();
     let (mut hub, url) = server(&db).await;
     let resumed = http(&url).await;
+    assert_eq!(
+        call(&resumed, "list_agents", json!({"status":"online"})).await["agents"],
+        json!([])
+    );
     assert!(call(&resumed, "resume_agent", json!({"token":"invalid"})).await["error"].is_string());
     let restored = call(&resumed, "resume_agent", json!({"token":first["token"]})).await;
     assert_eq!(restored["address"], first["address"]);
+    assert_eq!(
+        call(&resumed, "list_agents", json!({"status":"online"})).await["agents"][0]["is_self"],
+        true
+    );
     let me = call(&resumed, "whoami", json!({})).await;
     assert_eq!(
         me,

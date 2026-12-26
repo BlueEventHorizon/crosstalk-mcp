@@ -79,6 +79,22 @@ cp -n skills/crosstalk/SKILL.md "$HOME/.agents/skills/crosstalk/"
 
 候補を確認し、それぞれに「その名前で unique を true にして登録してください」と依頼する。片方の `list_agents` に今の2つの `address` があれば、同じサーバーに登録できている。このセッションでは次の例の手順2から始める。別の接続で以前のメールボックスを使う場合は、初回登録の代わりに `resume_agent` を使う。
 
+## 登録名を検索して相手を選ぶ
+
+SKILL に「このプロジェクトで接続中の Claude を一覧にして」と依頼し、候補を確認した後に「1番に設計レビューを依頼して」のように指定できる。番号は表示した一覧だけで有効。
+
+| 検索内容 | `list_agents` の引数 |
+| --- | --- |
+| 全件 | `{}` |
+| 登録名の一部 | `{"query":"review"}` |
+| 特定プロジェクトで接続中の Claude | `{"project":"crosstalk-mcp","agent":"claude","status":"online"}` |
+| レビュー担当 | `{"role":"reviewer"}` |
+| 切断中の復帰候補 | `{"query":"crosstalk","status":"offline"}` |
+
+英字の大小を区別せず、指定した条件をすべて満たす登録を返す。`project@claude:reviewer` は役割名、`project@codex#2` は連番付きの例。構成要素は完全一致で検索する。任意の旧表示名を探すには `query` を使う。
+
+登録前は `name` と `status`、登録後はさらに `address` と `is_self` が返る。`online` はこの常駐サーバーで登録・復帰した MCP セッションが残っていることを示す。異常切断は反映が遅れる場合があり、応答できることまでは保証しない。
+
 ## 会話の例
 
 1. A と B の各接続で `check_name` に候補を渡し、ユーザーの承認後に `register_agent` に `{"name":"project@claude#1","unique":true}` などを渡す。名前は完全一致で予約される。通信先の指定には返された `address` を使う。旧版の同名登録は残るため、複数候補を自動選択しない。

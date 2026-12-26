@@ -26,6 +26,7 @@ use tokio::{net::TcpListener, sync::watch, time::Instant};
 
 struct Hub {
     db: Mutex<Connection>,
+    presence: store::Presence,
     changes: watch::Sender<()>,
 }
 
@@ -50,6 +51,7 @@ fn spec(name: &'static str, description: &'static str, fields: &'static str) -> 
             "thread" | "seq" => json!({"type":"integer","minimum":1}),
             "before" => json!({"type":"integer","minimum":1}),
             "unique" => json!({"type":"boolean"}),
+            "status" => json!({"type":"string","enum":["online","offline"]}),
             "after" => json!({"type":"integer","minimum":0}),
             "timeout_ms" => json!({"type":"integer","minimum":1,"maximum":30000}),
             _ => json!({"type":"string","minLength":1}),
@@ -80,7 +82,11 @@ static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             "復帰用 token で以前の宛名を引き継ぐ。",
             "token",
         ),
-        spec("list_agents", "登録済みの宛名と表示名を列挙する。", ""),
+        spec(
+            "list_agents",
+            "登録名を検索する。query は部分一致、project・agent・role は構成要素の完全一致。status は MCP セッションの有無。複数条件はすべて満たすものを返す。",
+            "query? project? agent? role? status?",
+        ),
         spec(
             "list_threads",
             "既読・終了済みを含む参加履歴を作成順の新しい方から50件取得する。続きは next_before を before に渡す。",
@@ -147,6 +153,7 @@ fn validate(name: &str, args: &Value) -> Result<()> {
             "after" => v.as_i64().is_some_and(|n| n >= 0),
             "seq" | "thread" | "before" => v.as_i64().is_some_and(|n| n > 0),
             "unique" => v.is_boolean(),
+            "status" => matches!(v.as_str(), Some("online" | "offline")),
             "timeout_ms" => v.as_i64().is_some_and(|n| (1..=30000).contains(&n)),
             _ => v
                 .as_str()
@@ -260,6 +267,7 @@ async fn main() -> Result<()> {
             store::init(&db)?;
             let hub = Arc::new(Hub {
                 db: Mutex::new(db),
+                presence: Default::default(),
                 changes: watch::channel(()).0,
             });
             let config = StreamableHttpServerConfig::default()
@@ -267,7 +275,12 @@ async fn main() -> Result<()> {
                 .with_max_request_body_bytes(512 * 1024);
             let service: StreamableHttpService<Server, LocalSessionManager> =
                 StreamableHttpService::new(
-                    move || Ok(Server::Local(hub.clone(), Arc::default())),
+                    move || {
+                        Ok(Server::Local(
+                            hub.clone(),
+                            Arc::new(Mutex::new(store::Session::new(hub.presence.clone()))),
+                        ))
+                    },
                     Default::default(),
                     config,
                 );

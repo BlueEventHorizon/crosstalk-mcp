@@ -1,6 +1,10 @@
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 
 pub fn init(db: &Connection) -> Result<()> {
@@ -27,9 +31,102 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub type Presence = Arc<Mutex<HashMap<String, usize>>>;
+
 #[derive(Default)]
 pub struct Session {
-    pub address: Option<String>,
+    address: Option<String>,
+    presence: Presence,
+}
+
+impl Session {
+    pub fn new(presence: Presence) -> Self {
+        Self {
+            address: None,
+            presence,
+        }
+    }
+
+    fn bind(&mut self, address: String) {
+        let mut counts = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        *counts.entry(address.clone()).or_default() += 1;
+        self.address = Some(address);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // 同じメールボックスに複数接続がある場合は、最後の切断でのみオフラインになる。
+        if let Some(address) = &self.address {
+            let mut counts = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = counts.get_mut(address) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(address);
+                }
+            }
+        }
+    }
+}
+
+fn matches_name(name: &str, args: &Value) -> bool {
+    let (project, tail) = name.rsplit_once('@').unwrap_or(("", name));
+    let (agent, role) = tail.split_once(':').unwrap_or((tail, ""));
+    let agent = agent
+        .rsplit_once('#')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(agent, |(a, _)| a);
+    let exact = |key: &str, part: &str| {
+        args[key]
+            .as_str()
+            .is_none_or(|s| part.to_lowercase() == s.trim().to_lowercase())
+    };
+    args["query"]
+        .as_str()
+        .is_none_or(|q| name.to_lowercase().contains(&q.trim().to_lowercase()))
+        && exact("project", project)
+        && (exact("agent", agent)
+            || (agent.eq_ignore_ascii_case("Claude Code") && exact("agent", "claude")))
+        && exact("role", role)
+}
+
+fn directory(db: &Connection, session: &Session, args: &Value) -> Result<Value> {
+    let online = session
+        .presence
+        .lock()
+        .map_err(|_| anyhow::anyhow!("接続状態を取得できません"))?
+        .keys()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let mut q = db.prepare("SELECT address,name FROM agents ORDER BY rowid")?;
+    let mut rows = q.query([])?;
+    let mut agents = Vec::new();
+    while let Some(row) = rows.next()? {
+        let address: &str = row.get_ref(0)?.as_str()?;
+        let label: &str = row.get_ref(1)?.as_str()?;
+        // 初期版の自由入力に含まれ得るパスを検索で公開しない。
+        if label.contains(['/', '\\'])
+            || label.chars().any(char::is_control)
+            || !matches_name(label, args)
+        {
+            continue;
+        }
+        let status = if online.contains(address) {
+            "online"
+        } else {
+            "offline"
+        };
+        if args["status"].as_str().is_some_and(|s| s != status) {
+            continue;
+        }
+        let mut item = json!({"name":label,"status":status});
+        if let Some(me) = session.address.as_deref() {
+            item["address"] = json!(address);
+            item["is_self"] = json!(address == me);
+        }
+        agents.push(item);
+    }
+    Ok(json!({"agents":agents}))
 }
 
 pub enum Outcome {
@@ -154,23 +251,17 @@ pub fn execute(
                 })?;
             (address, secret.to_owned())
         };
-        session.address = Some(address.clone());
+        session.bind(address.clone());
         return Ok(Ready(json!({"address":address,"token":secret})));
+    }
+    if name == "list_agents" {
+        return Ok(Ready(directory(db, session, args)?));
     }
     let Some(me) = session.address.as_deref() else {
         bail!("先に register_agent または resume_agent を実行してください")
     };
     if name == "list_threads" {
         return Ok(Ready(thread_list(db, me, args["before"].as_i64())?));
-    }
-    if name == "list_agents" {
-        let mut q = db.prepare("SELECT address,name FROM agents ORDER BY rowid")?;
-        let agents = q
-            .query_map([], |r| {
-                Ok(json!({"address":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        return Ok(Ready(json!({"agents":agents})));
     }
     if name == "create_thread" {
         let to = text("to")?;
@@ -267,15 +358,11 @@ mod tests {
         init(&db).unwrap();
         db.execute_batch("INSERT INTO agents VALUES ('a','same','one'),('b','same','two');")
             .unwrap();
-        (
-            db,
-            Session {
-                address: Some("a".into()),
-            },
-            Session {
-                address: Some("b".into()),
-            },
-        )
+        let mut a = Session::default();
+        let mut b = Session::new(a.presence.clone());
+        a.bind("a".into());
+        b.bind("b".into());
+        (db, a, b)
     }
 
     #[test]
@@ -342,9 +429,55 @@ mod tests {
     }
 
     #[test]
-    fn registration_required() {
-        let (mut db, _, _) = fixture();
-        assert!(execute(&mut db, &mut Session::default(), "list_agents", &json!({})).is_err());
+    fn search_before_registration_does_not_grant_access() {
+        let (mut db, a, b) = fixture();
+        let mut observer = Session::new(a.presence.clone());
+        let mut other = Session::new(a.presence.clone());
+        other.bind("b".into());
+        drop(b);
+        let filter = json!({"status":"online"});
+        assert_eq!(
+            directory(&db, &observer, &filter).unwrap()["agents"],
+            json!([
+            {"name":"same","status":"online"},{"name":"same","status":"online"}])
+        );
+        drop(other);
+        assert_eq!(
+            directory(&db, &observer, &filter).unwrap()["agents"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(execute(&mut db, &mut observer, "check_inbox", &json!({})).is_err());
+        assert!(
+            execute(
+                &mut db,
+                &mut observer,
+                "create_thread",
+                &json!({"to":"a","subject":"test","body":"test"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn name_filters_are_literal_and_combined() {
+        let filters =
+            json!({"project":"My_Repo","agent":"claude","role":"reviewer","query":"_REPO@"});
+        assert!(matches_name("my_repo@Claude:Reviewer", &filters));
+        assert!(!matches_name("my_repo@claude#2", &filters));
+        assert!(!matches_name("my_repo2@claude:reviewer", &filters));
+        assert!(!matches_name("my_repo@codex:reviewer", &filters));
+        assert!(!matches_name(
+            "my_repo@claude:reviewer",
+            &json!({"query":"%"})
+        ));
+        assert!(matches_name("Claude Code", &json!({"agent":"Claude"})));
+        assert!(matches_name(
+            "開発@codex#2",
+            &json!({"project":"開発","agent":"codex"})
+        ));
     }
 
     #[test]
