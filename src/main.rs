@@ -1,3 +1,4 @@
+mod skill;
 mod store;
 
 use anyhow::{Result, bail, ensure};
@@ -251,6 +252,7 @@ impl ServerHandler for Server {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, rest @ ..] if mode == "skill" => skill::run(rest)?,
         [mode, port, path] if mode == "http" => {
             let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?)).await?;
             #[cfg(unix)]
@@ -297,7 +299,7 @@ async fn main() -> Result<()> {
                 .await?;
             upstream.cancel().await?;
         }
-        _ => bail!("usage: crosstalk-mcp http PORT DATABASE | stdio PORT"),
+        _ => bail!("usage: crosstalk-mcp http PORT DATABASE | stdio PORT | skill --help"),
     }
     Ok(())
 }

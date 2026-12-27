@@ -56,16 +56,23 @@ Claude Code で `Not checked (folder not trusted)` と表示された場合は�
 
 ## 3. ユーザー単位で SKILL を追加する
 
-共通の [SKILL](skills/crosstalk/SKILL.md) を使うと、登録前の候補確認と、会話の引き継ぎ手順を両クライアントに提供できる。CrossTalk のリポジトリ直下で使いたいクライアントの行を実行する。既存ファイルは上書きしない。利用先プロジェクトの変更やフックの追加は不要。
+共通の [SKILL](skills/crosstalk/SKILL.md) はビルド時にバイナリに組み込まれる。サーバーの起動は不要。ユーザー単位で配置するので、他のプロジェクトからも利用できる。利用先のリポジトリやフック設定は変更しない。
+
+| 対象 | 配置先 |
+| --- | --- |
+| `claude` | `~/.claude/skills/crosstalk/SKILL.md`。環境変数 `CLAUDE_CONFIG_DIR` を設定している場合はその配下の `skills/crosstalk/SKILL.md` |
+| `codex` | `~/.agents/skills/crosstalk/SKILL.md` |
+
+リポジトリ直下から実行する例。まず `status` と `--dry-run` で絶対パスを確認する。`--client` 省略時は両方を対象とする。
 
 ```sh
-# Claude Code
-mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/crosstalk"
-cp -n skills/crosstalk/SKILL.md "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/crosstalk/"
+./target/debug/crosstalk-mcp skill status
+./target/debug/crosstalk-mcp skill install --dry-run
+./target/debug/crosstalk-mcp skill install
 
-# Codex CLI
-mkdir -p "$HOME/.agents/skills/crosstalk"
-cp -n skills/crosstalk/SKILL.md "$HOME/.agents/skills/crosstalk/"
+# 一方だけに導入する場合
+./target/debug/crosstalk-mcp skill install --client claude
+./target/debug/crosstalk-mcp skill install --client codex
 ```
 
 新しいセッションで Claude Code なら `/crosstalk`、Codex なら `$crosstalk` に続けて「現在の登録を確認して、未登録ならこのプロジェクト用の候補を出してください」と依頼する。既存サーバーに `whoami` がない場合は、手順1で再ビルドした常駐プロセスに切り替え、クライアントも再接続する。
@@ -110,7 +117,25 @@ SKILL に「このプロジェクトで接続中の Claude を一覧にして」
 
 `whoami` で登録状態を確認する。復帰後は `list_threads` に `{}` を渡すと、自分の参加履歴が既読・終了済みを含めて新しい作成順に最大50件返る。`next_before` が数値なら、次の呼び出しに `{"before":数値}` を渡す。一覧の参照では既読にならない。過去の通信許可が継続しているかは別途確認する。
 
-## 登録を解除する
+## SKILL の更新と削除
+
+原典を変更した場合は `cargo build --locked` で再ビルドする。`update` は管理対象の内容を実行中のバイナリの同梱版に合わせる。未配置のクライアントには追加しない。`install` は既存の SKILL を更新しない。
+
+```sh
+./target/debug/crosstalk-mcp skill update --dry-run
+./target/debug/crosstalk-mcp skill update
+
+# Codex だけを削除する例。両方を削除する場合は --client codex を外す
+./target/debug/crosstalk-mcp skill uninstall --client codex --dry-run
+./target/debug/crosstalk-mcp skill uninstall --client codex
+./target/debug/crosstalk-mcp skill status
+```
+
+- 同じディレクトリの `.crosstalk-install.json` が管理記録。削除対象は未編集の管理対象ファイルとその記録だけ。CLI が作成した `crosstalk/` は空になった場合だけ取り除く。MCP 登録、会話履歴、他の SKILL は維持される。
+- 以前の手動コピーは同じ内容でも管理外。編集済み、管理記録の不整合、リンクを検出した場合も自動変更しない。必要なら既存ファイルを自分で確認・退避してから再実行する。
+- 両方を指定すると、事前検査で保護対象が一つでも見つかれば全体を止める。書き込みはクライアント単位。途中で失敗したら `skill status` で確認する。`.crosstalk-stage` が残っている場合は実行中の操作や退避ファイルを確認し、内容を確認せずに消さない。
+
+## MCP 登録を解除する
 
 解除したいクライアントの行だけを実行する。Claude Code で `--scope local` を使った場合は、登録時のディレクトリで解除時も `--scope local` を指定する。
 
