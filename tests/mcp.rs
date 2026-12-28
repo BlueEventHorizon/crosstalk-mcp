@@ -358,6 +358,20 @@ async fn manual_inbox_after_restart() {
             call(&receiver, "whoami", json!({})).await["name"],
             candidates["agents"][0]["name"]
         );
+        // 既存の接続を残したまま、別の接続から同じメールボックスに復帰する。
+        let another = http(&url).await;
+        let active = call(
+            &another,
+            "list_agents",
+            json!({"project":"repo","agent":"claude"}),
+        )
+        .await;
+        assert_eq!(
+            active["agents"],
+            json!([{"name":"repo@claude#1","status":"online"}])
+        );
+        let resumed = call(&another, "resume_agent", json!({"token":mailbox["token"]})).await;
+        assert_eq!(resumed["address"], mailbox["address"]);
         let unread = call(&receiver, "check_inbox", json!({})).await;
         assert_eq!(unread["items"].as_array().unwrap().len(), 1);
         let item = &unread["items"][0];
@@ -365,6 +379,11 @@ async fn manual_inbox_after_restart() {
         assert_eq!(item["seq"], sent["seq"]);
         let history = call(&receiver, "read_thread", json!({"thread":item["thread"]})).await;
         assert_eq!(history["messages"][0]["body"], "切断中の依頼");
+        assert_eq!(
+            call(&another, "read_thread", json!({"thread":item["thread"]})).await,
+            history
+        );
+        assert_eq!(call(&another, "check_inbox", json!({})).await, unread);
         assert_eq!(call(&receiver, "check_inbox", json!({})).await, unread);
         assert_eq!(
             call(
@@ -382,6 +401,15 @@ async fn manual_inbox_after_restart() {
         assert_eq!(
             call(&sender, "check_inbox", json!({})).await["items"],
             json!([])
+        );
+        assert_eq!(
+            call(&another, "check_inbox", json!({})).await["items"],
+            json!([])
+        );
+        another.cancel().await.unwrap();
+        assert_eq!(
+            call(&receiver, "whoami", json!({})).await["address"],
+            mailbox["address"]
         );
         receiver.cancel().await.unwrap();
         sender.cancel().await.unwrap();
