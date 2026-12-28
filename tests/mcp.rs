@@ -419,3 +419,89 @@ async fn manual_inbox_after_restart() {
     .await
     .expect("新着確認の試験時間超過");
 }
+
+#[tokio::test]
+async fn mailbox_cleanup() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let a = http(&url).await;
+    let b = http(&url).await;
+    let name = json!({"name":"repo@claude#1","unique":true});
+    let owner = call(&a, "register_agent", name.clone()).await;
+    call(&b, "register_agent", json!({"name":"repo@codex#1"})).await;
+    let request = json!({"to":owner["address"],"subject":"確認","body":"元の会話"});
+    let sent = call(&b, "create_thread", request.clone()).await;
+    let thread = json!({"thread":sent["thread"]});
+    let result = Command::new(BIN)
+        .args(["mailbox", "list"])
+        .arg(&db)
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success());
+    let rows = String::from_utf8(result.stdout).unwrap();
+    assert!(!rows.contains(owner["token"].as_str().unwrap()));
+    assert!(!rows.contains("元の会話"));
+    let target = rows
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|v| v["name"] == name["name"])
+        .unwrap();
+    assert_eq!(target["unread"], 1);
+    let revision = target["revision"].as_str().unwrap();
+    let remove = |confirm: bool| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["mailbox", "delete"]).arg(&db);
+        if confirm {
+            cmd.arg("--confirm");
+        }
+        cmd.arg(revision);
+        cmd
+    };
+    assert!(!remove(false).output().await.unwrap().status.success());
+    assert!(remove(true).output().await.unwrap().status.success());
+    assert!(!remove(true).output().await.unwrap().status.success());
+    assert!(call(&a, "read_thread", thread.clone()).await["error"].is_string());
+    assert_eq!(call(&a, "whoami", json!({})).await["registered"], false);
+    assert!(call(&a, "resume_agent", json!({"token":owner["token"]})).await["error"].is_string());
+    assert!(call(&b, "create_thread", request).await["error"].is_string());
+    assert!(
+        call(
+            &b,
+            "send_message",
+            json!({"thread":sent["thread"],"body":"追加"})
+        )
+        .await["error"]
+            .is_string()
+    );
+    assert_eq!(
+        call(&b, "list_agents", json!({"agent":"claude"})).await["agents"],
+        json!([])
+    );
+    let new_owner = call(&a, "register_agent", name).await;
+    assert!(new_owner["address"].is_string());
+    assert_ne!(new_owner["address"], owner["address"]);
+    assert!(call(&a, "read_thread", thread.clone()).await["error"].is_string());
+    let history = call(&b, "read_thread", thread).await;
+    assert_eq!(history["closed"], true);
+    assert_eq!(history["messages"][0]["body"], "元の会話");
+    a.cancel().await.unwrap();
+    b.cancel().await.unwrap();
+    hub.kill().await.unwrap();
+    let (mut hub, url) = server(&db).await;
+    let session = http(&url).await;
+    assert!(
+        call(&session, "resume_agent", json!({"token":owner["token"]})).await["error"].is_string()
+    );
+    assert_eq!(
+        call(&session, "list_agents", json!({"agent":"claude"})).await["agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    session.cancel().await.unwrap();
+    hub.kill().await.unwrap();
+    std::fs::remove_file(db).unwrap();
+}

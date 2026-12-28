@@ -1,3 +1,4 @@
+mod mailbox;
 mod skill;
 mod store;
 
@@ -252,6 +253,7 @@ impl ServerHandler for Server {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, rest @ ..] if mode == "mailbox" => mailbox::run(rest)?,
         [mode, rest @ ..] if mode == "skill" => skill::run(rest)?,
         [mode, port, path] if mode == "http" => {
             let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?)).await?;
@@ -299,7 +301,9 @@ async fn main() -> Result<()> {
                 .await?;
             upstream.cancel().await?;
         }
-        _ => bail!("usage: crosstalk-mcp http PORT DATABASE | stdio PORT | skill --help"),
+        _ => bail!(
+            "usage: crosstalk-mcp http PORT DATABASE | stdio PORT | skill --help | mailbox --help"
+        ),
     }
     Ok(())
 }

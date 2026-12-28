@@ -28,7 +28,7 @@ pub fn init(db: &Connection) -> Result<()> {
             agent TEXT NOT NULL REFERENCES agents, thread INTEGER NOT NULL REFERENCES threads,
             seen INTEGER NOT NULL, PRIMARY KEY(agent,thread));",
     )?;
-    Ok(())
+    crate::mailbox::init(db)
 }
 
 pub type Presence = Arc<Mutex<HashMap<String, usize>>>;
@@ -98,7 +98,7 @@ fn directory(db: &Connection, session: &Session, args: &Value) -> Result<Value> 
         .keys()
         .cloned()
         .collect::<std::collections::HashSet<_>>();
-    let mut q = db.prepare("SELECT address,name FROM agents ORDER BY rowid")?;
+    let mut q = db.prepare("SELECT address,name FROM active_agents ORDER BY registration_order")?;
     let mut rows = q.query([])?;
     let mut agents = Vec::new();
     while let Some(row) = rows.next()? {
@@ -137,7 +137,7 @@ pub enum Outcome {
 
 fn available(db: &Connection, label: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE name=?)",
+        "SELECT NOT EXISTS(SELECT 1 FROM active_agents WHERE name=?)",
         [label],
         |r| r.get(0),
     )?)
@@ -177,6 +177,39 @@ pub fn execute(
     name: &str,
     args: &Value,
 ) -> Result<Outcome> {
+    // 利用記録、削除済みの確認、操作本体を一つのトランザクションにまとめる。
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(me) = &session.address
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM active_agents WHERE address=?)",
+            [me],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        *session = Session::new(session.presence.clone());
+        ensure!(name == "whoami", "メールボックスは削除されました");
+    }
+    let result = execute_inner(&tx, session, name, args)?;
+    let binding = match &result {
+        Outcome::Ready(v) if matches!(name, "register_agent" | "resume_agent") => {
+            v["address"].as_str()
+        }
+        _ => None,
+    };
+    if let Some(address) = binding.or(session.address.as_deref())
+        && !matches!(name, "whoami" | "list_agents" | "check_name")
+        && !matches!(result, Outcome::Pending)
+    {
+        tx.execute("UPDATE mailbox_state SET last_used=unixepoch(),revision=lower(hex(randomblob(16))) WHERE address=?",[address])?;
+    }
+    tx.commit()?;
+    if let Some(address) = binding {
+        session.bind(address.to_owned());
+    }
+    Ok(result)
+}
+
+fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -> Result<Outcome> {
     use Outcome::*;
     let text = |key: &str| -> Result<&str> {
         let Some(value) = args[key].as_str() else {
@@ -215,14 +248,14 @@ pub fn execute(
         let (address, secret) = if name == "register_agent" {
             let label = text("name")?;
             let unique = args["unique"].as_bool().unwrap_or(false);
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = db;
             let reserved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM reserved_names WHERE name=?)",
                 [label],
                 |r| r.get(0),
             )?;
             ensure!(
-                !reserved && (!unique || available(&tx, label)?),
+                !reserved && (!unique || available(tx, label)?),
                 "この名前は使用中です。別の候補を確認してください"
             );
             let address = Uuid::new_v4().to_string();
@@ -237,21 +270,21 @@ pub fn execute(
                     params![label, address],
                 )?;
             }
-            tx.commit()?;
             (address, secret)
         } else {
             let secret = text("token")?;
             let address: String = db
-                .query_row("SELECT address FROM agents WHERE secret=?", [secret], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT address FROM active_agents WHERE secret=?",
+                    [secret],
+                    |r| r.get(0),
+                )
                 .map_err(|e| match e {
                     rusqlite::Error::QueryReturnedNoRows => anyhow::anyhow!("復帰できません"),
                     _ => e.into(),
                 })?;
             (address, secret.to_owned())
         };
-        session.bind(address.clone());
         return Ok(Ready(json!({"address":address,"token":secret})));
     }
     if name == "list_agents" {
@@ -266,10 +299,10 @@ pub fn execute(
     if name == "create_thread" {
         let to = text("to")?;
         ensure!(to != me, "自分自身を宛先にできません");
-        let tx = db.transaction()?;
+        let tx = db;
         ensure!(
             tx.execute(
-                "INSERT INTO threads(a,b,subject) SELECT ?,address,? FROM agents WHERE address=?",
+                "INSERT INTO threads(a,b,subject) SELECT ?,address,? FROM active_agents WHERE address=?",
                 params![me, text("subject")?, to]
             )? == 1,
             "宛先がありません"
@@ -280,7 +313,6 @@ pub fn execute(
             params![id, me, text("body")?],
         )?;
         let seq = tx.last_insert_rowid();
-        tx.commit()?;
         return Ok(Changed(json!({"thread":id,"seq":seq})));
     }
     let after = args["after"].as_i64().unwrap_or(0);
@@ -302,7 +334,7 @@ pub fn execute(
     let Some(id) = args["thread"].as_i64() else {
         bail!("thread が必要です")
     };
-    let tx = db.transaction()?;
+    let tx = db;
     let mut state = tx.prepare("SELECT closed,subject FROM threads WHERE id=? AND ? IN (a,b)")?;
     let (closed, subject) = {
         let mut rows = state.query(params![id, me])?;
@@ -345,7 +377,6 @@ pub fn execute(
         }
         _ => bail!("不明な操作です"),
     };
-    tx.commit()?;
     Ok(out)
 }
 
