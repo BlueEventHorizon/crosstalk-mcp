@@ -337,8 +337,27 @@ async fn manual_inbox_after_restart() {
         .await;
         assert!(sent["seq"].is_number());
         let receiver = http(&url).await;
+        // 同じプロジェクトの Codex は復帰候補に含めない。検索だけでは登録されない。
+        let candidates = call(
+            &receiver,
+            "list_agents",
+            json!({"project":"repo","agent":"claude"}),
+        )
+        .await;
+        assert_eq!(
+            candidates["agents"],
+            json!([{"name":"repo@claude#1","status":"offline"}])
+        );
+        assert_eq!(
+            call(&receiver, "whoami", json!({})).await["registered"],
+            false
+        );
         let restored = call(&receiver, "resume_agent", json!({"token":mailbox["token"]})).await;
         assert_eq!(restored["address"], mailbox["address"]);
+        assert_eq!(
+            call(&receiver, "whoami", json!({})).await["name"],
+            candidates["agents"][0]["name"]
+        );
         let unread = call(&receiver, "check_inbox", json!({})).await;
         assert_eq!(unread["items"].as_array().unwrap().len(), 1);
         let item = &unread["items"][0];
