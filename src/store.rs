@@ -481,6 +481,55 @@ mod tests {
     }
 
     #[test]
+    fn same_agent_notice_candidates() {
+        let (mut db, current, _) = fixture();
+        let mut newcomer = Session::new(current.presence.clone());
+        let filter = json!({"project":"repo","agent":"claude"});
+        db.execute_batch(
+            "INSERT INTO agents VALUES
+            ('c','repo@codex#1','three'),('d','other@claude#1','four');",
+        )
+        .unwrap();
+        assert_eq!(
+            directory(&db, &newcomer, &filter).unwrap()["agents"],
+            json!([])
+        );
+        execute(
+            &mut db,
+            &mut newcomer,
+            "register_agent",
+            &json!({"name":"repo@claude#2","unique":true}),
+        )
+        .unwrap();
+        let mut peer = Session::new(current.presence.clone());
+        execute(
+            &mut db,
+            &mut peer,
+            "register_agent",
+            &json!({"name":"repo@claude:設計","unique":true}),
+        )
+        .unwrap();
+        drop(peer);
+        let agents = directory(&db, &newcomer, &filter).unwrap();
+        let others: Vec<_> = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["is_self"] == false)
+            .collect();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0]["name"], "repo@claude:設計");
+        let next = Session::new(current.presence.clone());
+        assert_eq!(
+            directory(&db, &next, &filter).unwrap()["agents"],
+            json!([
+                {"name":"repo@claude#2","status":"online"},
+                {"name":"repo@claude:設計","status":"offline"}
+            ])
+        );
+    }
+
+    #[test]
     fn first_message_failure_rolls_back_thread() {
         let (mut db, mut a, _) = fixture();
         db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'failure'); END;").unwrap();
