@@ -300,3 +300,75 @@ async fn scenario() {
     hub.kill().await.unwrap();
     std::fs::remove_file(db).unwrap();
 }
+
+#[tokio::test]
+async fn manual_inbox_after_restart() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        std::fs::create_dir_all(".temp").unwrap();
+        let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+        let (mut hub, url) = server(&db).await;
+        let receiver = http(&url).await;
+        let mailbox = call(
+            &receiver,
+            "register_agent",
+            json!({"name":"repo@claude#1","unique":true}),
+        )
+        .await;
+        assert_eq!(
+            call(&receiver, "check_inbox", json!({})).await["items"],
+            json!([])
+        );
+        receiver.cancel().await.unwrap();
+        hub.kill().await.unwrap();
+
+        let (mut hub, url) = server(&db).await;
+        let sender = http(&url).await;
+        let from = call(
+            &sender,
+            "register_agent",
+            json!({"name":"repo@codex#1","unique":true}),
+        )
+        .await;
+        let sent = call(
+            &sender,
+            "create_thread",
+            json!({"to":mailbox["address"],"subject":"確認","body":"切断中の依頼"}),
+        )
+        .await;
+        assert!(sent["seq"].is_number());
+        let receiver = http(&url).await;
+        let restored = call(&receiver, "resume_agent", json!({"token":mailbox["token"]})).await;
+        assert_eq!(restored["address"], mailbox["address"]);
+        let unread = call(&receiver, "check_inbox", json!({})).await;
+        assert_eq!(unread["items"].as_array().unwrap().len(), 1);
+        let item = &unread["items"][0];
+        assert_eq!(item["sender"], from["address"]);
+        assert_eq!(item["seq"], sent["seq"]);
+        let history = call(&receiver, "read_thread", json!({"thread":item["thread"]})).await;
+        assert_eq!(history["messages"][0]["body"], "切断中の依頼");
+        assert_eq!(call(&receiver, "check_inbox", json!({})).await, unread);
+        assert_eq!(
+            call(
+                &receiver,
+                "mark_as_read",
+                json!({"thread":item["thread"],"seq":item["seq"]})
+            )
+            .await["ok"],
+            true
+        );
+        assert_eq!(
+            call(&receiver, "check_inbox", json!({})).await["items"],
+            json!([])
+        );
+        assert_eq!(
+            call(&sender, "check_inbox", json!({})).await["items"],
+            json!([])
+        );
+        receiver.cancel().await.unwrap();
+        sender.cancel().await.unwrap();
+        hub.kill().await.unwrap();
+        std::fs::remove_file(db).unwrap();
+    })
+    .await
+    .expect("新着確認の試験時間超過");
+}
