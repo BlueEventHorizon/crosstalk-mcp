@@ -1,3 +1,4 @@
+mod confirm;
 mod local;
 mod mailbox;
 mod skill;
@@ -8,8 +9,9 @@ use axum::Router;
 use rmcp::{
     RoleClient, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ErrorData,
+        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        Tool,
     },
     service::{Peer, RequestContext},
     transport::{
@@ -98,7 +100,7 @@ static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         ),
         spec(
             "create_thread",
-            "to に宛名を指定し、件名と最初の本文を送る。",
+            "宛先・件名・本文をユーザーに提示し、「送信」の場合だけ新規スレッドを作る。修正時は変更案を再提示する。",
             "to subject body",
         ),
         spec(
@@ -169,9 +171,9 @@ fn validate(name: &str, args: &Value) -> Result<()> {
 }
 
 impl Server {
-    async fn run(&self, req: CallToolRequestParams) -> Result<CallToolResult> {
+    async fn run(&self, req: CallToolRequestParams) -> Result<CallToolResponse> {
         let (hub, session) = match self {
-            Self::Relay(peer) => return Ok(peer.call_tool(req).await?),
+            Self::Relay(peer) => return confirm::relay(peer, req).await,
             Self::Local(h, s) => (h, s),
         };
         let args = Value::Object(req.arguments.unwrap_or_default());
@@ -183,6 +185,8 @@ impl Server {
         loop {
             let (h, s, name, input) =
                 (hub.clone(), session.clone(), req.name.clone(), args.clone());
+            let state = req.request_state.clone();
+            let responses = req.input_responses.clone();
             let result = tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut db =
                     h.db.lock()
@@ -190,26 +194,32 @@ impl Server {
                 let mut me = s
                     .lock()
                     .map_err(|_| anyhow::anyhow!("接続を利用できません"))?;
+                if name == "create_thread"
+                    && let Some(response) = me.review(&db, &input, state, responses)?
+                {
+                    return Ok(Some(response));
+                }
                 let out = store::execute(&mut db, &mut me, &name, &input)?;
                 if matches!(out, store::Outcome::Changed(_)) {
                     h.changes.send_replace(());
                 }
-                Ok(out)
+                Ok(match out {
+                    store::Outcome::Changed(v) | store::Outcome::Ready(v) => {
+                        Some(CallToolResult::structured(v).into())
+                    }
+                    store::Outcome::Pending => None,
+                })
             })
             .await??;
-            match result {
-                store::Outcome::Changed(v) | store::Outcome::Ready(v) => {
-                    return Ok(CallToolResult::structured(v));
-                }
-                store::Outcome::Pending => {
-                    if Instant::now() >= deadline
-                        || tokio::time::timeout_at(deadline, changes.changed())
-                            .await
-                            .is_err()
-                    {
-                        return Ok(CallToolResult::structured(json!({"timeout":true})));
-                    }
-                }
+            if let Some(response) = result {
+                return Ok(response);
+            }
+            if Instant::now() >= deadline
+                || tokio::time::timeout_at(deadline, changes.changed())
+                    .await
+                    .is_err()
+            {
+                return Ok(CallToolResult::structured(json!({"timeout":true})).into());
             }
         }
     }
@@ -217,9 +227,12 @@ impl Server {
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("crosstalk-mcp", env!("CARGO_PKG_VERSION")),
-        )
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        capabilities.experimental = Some([(confirm::META.into(), Default::default())].into());
+        ServerConfig::new(capabilities).with_server_info(Implementation::new(
+            "crosstalk-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
     }
     async fn list_tools(
         &self,
@@ -242,12 +255,12 @@ impl ServerHandler for Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let result = tokio::select! {
-            r=self.run(req)=>r,
+            r=self.dispatch(req,&ctx)=>r,
             _=ctx.ct.cancelled()=>Err(anyhow::anyhow!("キャンセルされました")),
         };
-        Ok(result
-            .unwrap_or_else(|e| CallToolResult::structured_error(json!({"error":e.to_string()})))
-            .into())
+        Ok(result.unwrap_or_else(|e| {
+            CallToolResult::structured_error(json!({"error":e.to_string()})).into()
+        }))
     }
 }
 
@@ -296,9 +309,12 @@ async fn main() -> Result<()> {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header(auth);
-            let upstream =
-                ().serve(StreamableHttpClientTransport::with_client(client, config))
-                    .await?;
+            let upstream = ClientConfig::new(
+                Default::default(),
+                Implementation::new("crosstalk-stdio", env!("CARGO_PKG_VERSION")),
+            )
+            .serve(StreamableHttpClientTransport::with_client(client, config))
+            .await?;
             Server::Relay(upstream.peer().clone())
                 .serve(stdio())
                 .await?

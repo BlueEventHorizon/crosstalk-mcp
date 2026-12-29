@@ -1,6 +1,9 @@
 use rmcp::{
-    RoleClient, ServiceExt,
-    model::CallToolRequestParams,
+    ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
+        ElicitRequestParams, ElicitResult, ElicitationAction, ErrorData, ProtocolVersion,
+    },
     service::{Peer, RunningService},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
@@ -14,7 +17,27 @@ use tokio::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_crosstalk-mcp");
-type Client = RunningService<RoleClient, ()>;
+struct Fixture;
+impl ClientHandler for Fixture {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            rmcp::model::Implementation::new("test", "1"),
+        )
+    }
+    async fn create_elicitation(
+        &self,
+        req: ElicitRequestParams,
+        _: rmcp::service::RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let ElicitRequestParams::FormElicitationParams { message, .. } = req else {
+            panic!()
+        };
+        assert!(message.contains("初回の送信内容"));
+        Ok(ElicitResult::new(ElicitationAction::Accept).with_content(json!({"decision":"送信"})))
+    }
+}
+type Client = RunningService<RoleClient, Fixture>;
 async fn server(path: &Path) -> (Child, String) {
     let mut child = Command::new(BIN)
         .env("HOME", std::fs::canonicalize(".temp").unwrap())
@@ -40,13 +63,48 @@ async fn http(url: &str) -> Client {
     .unwrap();
     let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
         .auth_header(record["bearer"].as_str().unwrap());
-    ().serve(StreamableHttpClientTransport::from_config(config))
+    Fixture
+        .serve(StreamableHttpClientTransport::from_config(config))
         .await
         .unwrap()
 }
+fn answer(req: CallToolRequestParams, state: String, decision: &str) -> CallToolRequestParams {
+    req.with_request_state(state).with_input_responses(
+        [(
+            "review".into(),
+            json!({"action":"accept","content":{"decision":decision}}),
+        )]
+        .into(),
+    )
+}
+async fn preview_message(client: &Peer<RoleClient>, req: &CallToolRequestParams) -> String {
+    let CallToolResponse::InputRequired(form) = client.call_tool_once(req.clone()).await.unwrap()
+    else {
+        panic!("確認要求が必要です")
+    };
+    let form_json = serde_json::to_value(&form).unwrap();
+    let msg = form_json["inputRequests"]["review"]["params"]["message"]
+        .as_str()
+        .unwrap();
+    let to = &req.arguments.as_ref().unwrap()["to"].as_str().unwrap();
+    assert!(msg.ends_with(&format!(
+        "宛先：Claude Code（{to}）\n件名：設計\n本文：\n依頼\n補足"
+    )));
+    form.request_state.unwrap()
+}
 async fn call(client: &Peer<RoleClient>, name: &'static str, args: Value) -> Value {
     let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
-    let r = client.call_tool(req).await.unwrap();
+    let r = match client.call_tool_once(req.clone()).await.unwrap() {
+        CallToolResponse::InputRequired(form) => {
+            assert_eq!(name, "create_thread");
+            client
+                .call_tool(answer(req, form.request_state.unwrap(), "送信"))
+                .await
+                .unwrap()
+        }
+        CallToolResponse::Complete(r) => r,
+        _ => panic!("未対応の応答"),
+    };
     let v = r.structured_content.expect("構造化応答");
     assert_eq!(
         r.is_error.unwrap_or_default(),
@@ -88,7 +146,15 @@ async fn scenario() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let a = ().serve((relay.stdout.take().unwrap(), relay.stdin.take().unwrap())).await.unwrap();
+    let a = Fixture
+        .serve_with_lifecycle(
+            (relay.stdout.take().unwrap(), relay.stdin.take().unwrap()),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
     let b = http(&url).await;
     let c = http(&url).await;
     assert_eq!(a.list_all_tools().await.unwrap().len(), 14);
@@ -175,6 +241,76 @@ async fn scenario() {
         json!([])
     );
     assert!(!agents.to_string().contains("token"));
+    let draft = CallToolRequestParams::new("create_thread").with_arguments(
+        json!({"to":second["address"],"subject":"設計","body":"依頼\n補足"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    for (decision, status) in [("修正", "revise"), ("キャンセル", "cancelled")] {
+        let state = preview_message(&a, &draft).await;
+        let request = answer(draft.clone(), state, decision);
+        let result = a.call_tool_once(request.clone()).await.unwrap();
+        let CallToolResponse::Complete(result) = result else {
+            panic!()
+        };
+        assert_eq!(
+            result.structured_content.unwrap(),
+            json!({"sent":false,"status":status})
+        );
+        assert!(a.call_tool(request).await.unwrap().is_error.unwrap());
+    }
+    let state = preview_message(&a, &draft).await;
+    let request = answer(draft.clone(), state, "送信");
+    assert!(
+        c.call_tool(request.clone())
+            .await
+            .unwrap()
+            .is_error
+            .unwrap()
+    );
+    for (key, value) in [
+        ("to", third["address"].clone()),
+        ("subject", json!("別件")),
+        ("body", json!("変更")),
+    ] {
+        let state = preview_message(&a, &draft).await;
+        let original = answer(draft.clone(), state, "送信");
+        let mut altered = original.clone();
+        altered
+            .arguments
+            .as_mut()
+            .unwrap()
+            .insert(key.into(), value);
+        assert!(a.call_tool(altered).await.unwrap().is_error.unwrap());
+        assert!(a.call_tool(original).await.unwrap().is_error.unwrap());
+    }
+    assert!(a.call_tool(request).await.unwrap().is_error.unwrap());
+    for action in ["decline", "cancel"] {
+        let state = preview_message(&a, &draft).await;
+        let rejected = draft
+            .clone()
+            .with_request_state(state)
+            .with_input_responses(
+                [(
+                    "review".into(),
+                    json!({"action":action,"content":{"decision":"送信"}}),
+                )]
+                .into(),
+            );
+        assert_eq!(
+            a.call_tool(rejected)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap()["sent"],
+            false
+        );
+    }
+    assert_eq!(
+        call(&b, "list_threads", json!({})).await["threads"],
+        json!([])
+    );
     let (inbox, created) = tokio::join!(
         call(&b, "wait_for_inbox", json!({"timeout_ms":2000})),
         async {
@@ -569,8 +705,8 @@ async fn concurrent_stdio_startup() {
     let mut a = relay();
     let mut b = relay();
     let (left, right) = tokio::join!(
-        ().serve((a.stdout.take().unwrap(), a.stdin.take().unwrap())),
-        ().serve((b.stdout.take().unwrap(), b.stdin.take().unwrap()))
+        Fixture.serve((a.stdout.take().unwrap(), a.stdin.take().unwrap())),
+        Fixture.serve((b.stdout.take().unwrap(), b.stdin.take().unwrap()))
     );
     let left = left.unwrap();
     let right = right.unwrap();

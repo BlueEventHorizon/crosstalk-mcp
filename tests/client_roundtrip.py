@@ -45,6 +45,16 @@ def codex(stack, env, cwd):
         ident = next(ids)
         print(json.dumps(dict(id=ident, method=method, params=params)), file=proc.stdin, flush=True)
         reply = replies.get(timeout=25)
+        if params.get('tool') == 'create_thread':
+            assert reply.get('method') == 'mcpServer/elicitation/request', list(reply)
+            form = reply['params']
+            assert form['serverName'] == 'crosstalk'
+            args = params['arguments']
+            assert form['message'].endswith(
+                f"宛先：project@claude#1（{args['to']}）\n件名：{args['subject']}\n本文：\n{args['body']}")
+            result = dict(action='accept', content=dict(decision='送信'))
+            print(json.dumps(dict(id=reply['id'], result=result)), file=proc.stdin, flush=True)
+            reply = replies.get(timeout=25)
         assert reply['id'] == ident and 'result' in reply, method
         return reply['result']
 

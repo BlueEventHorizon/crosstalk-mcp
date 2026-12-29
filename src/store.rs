@@ -35,7 +35,8 @@ pub type Presence = Arc<Mutex<HashMap<String, usize>>>;
 
 #[derive(Default)]
 pub struct Session {
-    address: Option<String>,
+    pub(crate) address: Option<String>,
+    pub(crate) pending: Option<crate::confirm::Draft>,
     presence: Presence,
 }
 
@@ -43,6 +44,7 @@ impl Session {
     pub fn new(presence: Presence) -> Self {
         Self {
             address: None,
+            pending: None,
             presence,
         }
     }
@@ -209,18 +211,20 @@ pub fn execute(
     Ok(result)
 }
 
+pub(crate) fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    let Some(value) = args[key].as_str() else {
+        bail!("文字列が必要です: {key}")
+    };
+    ensure!(
+        !value.trim().is_empty() && value.len() <= 65536,
+        "空文字または長すぎる入力です: {key}"
+    );
+    Ok(value)
+}
+
 fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -> Result<Outcome> {
     use Outcome::*;
-    let text = |key: &str| -> Result<&str> {
-        let Some(value) = args[key].as_str() else {
-            bail!("文字列が必要です: {key}")
-        };
-        ensure!(
-            !value.trim().is_empty() && value.len() <= 65536,
-            "空文字または長すぎる入力です: {key}"
-        );
-        Ok(value)
-    };
+    let text = |key: &str| field(args, key);
     if name == "whoami" {
         let Some(me) = &session.address else {
             return Ok(Ready(json!({"registered":false})));
