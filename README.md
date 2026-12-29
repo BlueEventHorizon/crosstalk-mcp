@@ -159,4 +159,13 @@ cargo test --locked
 python3 -m unittest discover -s tests
 ```
 
-Rust の統合試験ではループバックで一時的に TCP ポートを使用する。Python の試験は SQLite の待機方式を比較する独立した予備試験。詳細は [検証計画](docs/specs/base/plan/PLAN-001_crosstalk.md) と [基本設計案](docs/specs/base/design/DES-001_crosstalk.md) を参照。
+Rust の統合試験ではループバックで一時的に TCP ポートを使用する。Python の単体試験では SQLite の待機方式と、ツール呼び出しと応答の対応を検証する。
+
+Claude Code と Codex CLI がある環境では、次のコマンドで両クライアント間の2往復を再現できる。専用の一時ホーム、SQLite、ループバックの模擬 API を使う。普段のメールボックスや外部モデルは使わない。
+
+```sh
+cargo build --release --locked
+python3 tests/client_roundtrip.py
+```
+
+詳細は [検証計画](docs/specs/base/plan/PLAN-001_crosstalk.md) と [基本設計案](docs/specs/base/design/DES-001_crosstalk.md) を参照。

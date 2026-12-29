@@ -1,0 +1,218 @@
+"""実際の CLI とローカル模擬応答による通信試験。実モデルや既存の設定は使わない。"""
+from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import subprocess as sp
+import tempfile
+from threading import Thread
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / 'target/release/crosstalk-mcp'
+PREFIX = 'mcp__crosstalk__'
+
+
+def start(stack, env, cwd, *args):
+    proc = sp.Popen(args, cwd=cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE,
+                    stderr=sp.PIPE, text=True)
+
+    def stop():
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
+
+    stack.callback(stop)
+    return proc
+
+
+def codex(stack, env, cwd):
+    proc = start(stack, env, cwd, 'codex', 'app-server')
+    replies = Queue()
+
+    def receive():
+        for line in proc.stdout:
+            msg = json.loads(line)
+            if 'id' in msg:
+                replies.put(msg)
+
+    Thread(target=receive, daemon=True).start()
+    ids = iter(range(100))
+
+    def rpc(method, params):
+        ident = next(ids)
+        print(json.dumps(dict(id=ident, method=method, params=params)), file=proc.stdin, flush=True)
+        reply = replies.get(timeout=25)
+        assert reply['id'] == ident and 'result' in reply, method
+        return reply['result']
+
+    rpc('initialize', dict(clientInfo=dict(name='local_test', version='1'),
+                           capabilities={'experimentalApi': True}))
+    print(json.dumps(dict(method='initialized')), file=proc.stdin, flush=True)
+    skills = rpc('skills/list', {'cwds': [str(cwd)]})
+    assert any(s['name'] == 'crosstalk' and s['enabled']
+               for item in skills['data'] for s in item['skills'])
+    tid = rpc('thread/start', dict(ephemeral=True, cwd=str(cwd)))['thread']['id']
+    status = rpc('mcpServerStatus/list', dict(serverName='crosstalk', threadId=tid))
+    assert 'whoami' in status['data'][0]['tools']
+
+    def call(tool, **args):
+        reply = rpc('mcpServer/tool/call', dict(server='crosstalk', threadId=tid,
+                                               tool=tool, arguments=args))
+        assert not reply.get('isError'), tool
+        return reply['structuredContent']
+    return call
+
+
+def tool_result(messages, call_id):
+    # ツール応答の後にシステムメッセージが付く場合もある。
+    matches = [block for message in messages for block in message['content']
+               if isinstance(block, dict) and block.get('type') == 'tool_result'
+               and block.get('tool_use_id') == call_id]
+    assert len(matches) == 1, (call_id, len(matches))
+    block = matches[0]
+    assert not block.get('is_error'), call_id
+    return json.loads(block['content'])
+
+
+class LocalResponses(BaseHTTPRequestHandler):
+    """Claude Code が呼ぶローカル API。事前に決めたツール呼び出しだけを返す。"""
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if 'messages' not in data:
+            self.send_error(404)
+            return
+        index = self.server.index
+        self.server.index += 1
+        if index:
+            self.server.results.append(data['messages'])
+        else:
+            self.server.loaded = '接続認証は中継が行う' in json.dumps(data['messages'], ensure_ascii=False)
+        events = []
+
+        def add(kind, **fields):
+            payload = json.dumps(dict(type=kind, **fields))
+            events.append(f'event: {kind}\ndata: {payload}\n\n')
+
+        add('message_start', message=dict(id=f'msg_local{index}', type='message',
+            model=data['model'], role='assistant', content=[], stop_reason=None,
+            stop_sequence=None, usage=dict(input_tokens=100, output_tokens=1)))
+        if index < len(self.server.steps):
+            name, args = self.server.steps[index]
+            add('content_block_start', index=0, content_block=dict(type='tool_use',
+                name=PREFIX + name, id=f'toolu_local{index}', input={}))
+            add('content_block_delta', index=0, delta=dict(type='input_json_delta',
+                partial_json=json.dumps(args)))
+            reason = 'tool_use'
+        else:
+            add('content_block_start', index=0, content_block=dict(type='text', text=''))
+            add('content_block_delta', index=0, delta=dict(type='text_delta', text='ok'))
+            reason = 'end_turn'
+        add('content_block_stop', index=0)
+        add('message_delta', delta=dict(stop_reason=reason, stop_sequence=None),
+            usage=dict(output_tokens=8))
+        add('message_stop')
+        payload = ''.join(events).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def claude(env, cwd, config, steps):
+    with ThreadingHTTPServer(('127.0.0.1', 0), LocalResponses) as mock:
+        mock.steps, mock.results, mock.index, mock.loaded = steps, [], 0, False
+        Thread(target=mock.serve_forever, daemon=True).start()
+        try:
+            result = sp.run(['claude', '-p', '--no-session-persistence',
+                '--setting-sources', 'user', '--strict-mcp-config', '--mcp-config', config,
+                '--allowedTools', *sorted({PREFIX + name for name, _ in steps}),
+                '--', '/crosstalk local test'], cwd=cwd, text=True, capture_output=True,
+                env=dict(env, ANTHROPIC_BASE_URL=f'http://127.0.0.1:{mock.server_port}'),
+                timeout=45)
+            assert result.returncode == 0 and mock.loaded
+            assert len(mock.results) == len(steps)
+            return [tool_result(messages, f'toolu_local{i}')
+                    for i, messages in enumerate(mock.results)]
+        finally:
+            mock.shutdown()
+
+
+def run(home, stack):
+    cwd = home / 'project'
+    cwd.mkdir()
+    codex_home = home / '.codex'
+    codex_home.mkdir()
+    env = dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(codex_home),
+               CLAUDE_CONFIG_DIR=str(home / '.claude'), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
+               ANTHROPIC_API_KEY='local-placeholder', CLAUDE_CODE_MAX_RETRIES='0',
+               OPENAI_BASE_URL='http://127.0.0.1:1', OPENAI_API_KEY='local-placeholder')
+    sp.run([BIN, 'skill', 'install'], env=env, cwd=cwd, check=True, capture_output=True)
+    db = home / 'test.sqlite'
+    hub = start(stack, env, cwd, BIN, 'http', '0', db)
+    url = hub.stderr.readline().strip()
+    assert url.startswith('http://127.0.0.1:')
+    args = ['stdio', url.split(':')[-1].split('/')[0], str(db)]
+    config = json.dumps({'mcpServers': {'crosstalk': dict(command=str(BIN), args=args)}})
+    (codex_home / 'config.toml').write_text(
+        f'[mcp_servers.crosstalk]\ncommand = {json.dumps(str(BIN))}\nargs = {json.dumps(args)}\n')
+    call = codex(stack, env, cwd)
+    assert not call('whoami')['registered']
+    sender = call('register_agent', name='project@codex#1', unique=True)['address']
+    reviewer = 'project@claude#1'
+    observer = 'project@claude#2'
+    for name in (reviewer, observer):
+        replies = claude(env, cwd, config, [('register_agent', dict(name=name, unique=True))])
+        assert 'address' in replies[0]
+    agents = call('list_agents', project='project', agent='claude')['agents']
+    assert len(agents) == 2
+    target = next(a['address'] for a in agents if a['name'] == reviewer)
+    sent = call('create_thread', to=target, subject='local-test', body='review-request')
+    thread = sent['thread']
+    # 別の起動から同じ宛名へ復帰し、ユーザーによる新着確認の指示を模擬する。
+    for after, expected, answer in [(sent['seq'], 'review-request', 'question'),
+                                    (None, 'clarification', 'review-result')]:
+        if after is None:
+            after = call('send_message', thread=thread, body=expected)['seq']
+        steps = [('resume_agent', dict(name=reviewer)), ('check_inbox', {}),
+                 ('read_thread', dict(thread=thread)), ('mark_as_read', dict(thread=thread, seq=after)),
+                 ('check_inbox', {}), ('send_message', dict(thread=thread, body=answer))]
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(claude, env, cwd, config, steps)
+            response = call('wait_for_reply', thread=thread, after=after, timeout_ms=20000)
+            replies = job.result()
+        assert replies[0]['address'] == target
+        assert replies[1]['items'] == [dict(thread=thread, seq=after, sender=sender,
+                                            subject='local-test', closed=False)]
+        assert replies[2]['messages'][-1]['body'] == expected
+        assert replies[3]['ok'] is True
+        assert replies[4]['items'] == []
+        assert replies[5]['seq'] == response['messages'][0]['seq']
+        assert response['messages'][0]['body'] == answer
+        print('Codex -> Claude Code -> Codex:', expected, answer)
+    other = claude(env, cwd, config, [('resume_agent', dict(name=observer)), ('check_inbox', {})])
+    assert other[0]['address'] == next(a['address'] for a in agents if a['name'] == observer)
+    assert other[1]['items'] == []
+    assert call('close_thread', thread=thread)['closed']
+    history = call('read_thread', thread=thread)
+    assert history['closed']
+    assert [m['sender'] for m in history['messages']] == [sender, target, sender, target]
+    assert [m['body'] for m in history['messages']] == [
+        'review-request', 'question', 'clarification', 'review-result']
+    another = call('create_thread', to=target, subject='separate', body='new-request')
+    assert another['thread'] != thread
+    assert call('read_thread', thread=thread) == history
+    assert call('close_thread', thread=another['thread'])['closed']
+    print('OK: 4 messages, read receipts, isolated second mailbox, closed and separate threads')
+
+
+if __name__ == '__main__':
+    (ROOT / '.temp').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / '.temp') as tmp, ExitStack() as stack:
+        run(Path(tmp), stack)

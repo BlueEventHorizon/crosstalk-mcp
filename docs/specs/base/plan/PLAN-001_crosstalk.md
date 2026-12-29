@@ -2,11 +2,15 @@
 
 用語集は [CrossTalk MCP 用語集][terms] を参照。
 
-[基本要件](../requirement/APP-001_crosstalk.md) と [基本設計案](../design/DES-001_crosstalk.md) に対応する。SQLite の予備試験と Rust の MCP 統合試験を実施した。実際の AI クライアントによる受け入れ試験は未実施。
+[基本要件](../requirement/APP-001_crosstalk.md) と [基本設計案](../design/DES-001_crosstalk.md) に対応する。SQLite の予備試験、Rust の MCP 統合試験、実際の CLI を使った通信試験を実施した。実モデルがユーザーの指示を解釈して会話する受け入れ試験は未実施。
 
 [MCP 統合試験](../../../../tests/mcp.rs) は `cargo test --locked --test mcp` で再現できる。stdio で1接続、Streamable HTTP で2接続を起動し、同名の受信先の分離、4発言の往復、待機のキャンセル後の返信、終了、再起動後の復帰を確認した。発言はテストプログラムが送るため、REQ-06 の自律応答の合格には含めない。
 
 REQ-16 のサーバー側は `manual_inbox_after_restart` で確認した。受信側が切断し、サーバー再起動後に届いた依頼を復帰後に取得できた。本文を読んでも未読が残り、明示的に既読にした後は一覧から消えた。送信側への自動返信はなかった。実際のクライアントでの指示の解釈は未検証。
+
+[クライアント間の通信試験](../../../../tests/client_roundtrip.py) は `cargo build --release --locked` の後に `python3 tests/client_roundtrip.py` で実行する。Claude Code 2.1.358 のツール呼び出しをローカル模擬 API から指定し、Codex CLI 0.180.0 の App Server から対向のツールを呼び出す。両者は一時ホームの共通 SKILL と一時データベースを使い、stdio で接続する。
+
+REQ-02〜04、REQ-07、REQ-13、REQ-16 の通信部分を確認した。復帰した受信側が依頼を読み、質問・補足・回答まで同じ[スレッド]で往復した。既読後と別の受信先の未読一覧は空だった。終了後に別件を作成しても元の4発言は変化しなかった。Claude Code の応答は末尾のメッセージに限らず、対応する `tool_use_id` の結果を一件だけ取得して検証する。
 
 ## 1. 待機中のクライアントで実行を再開できるか調べる
 
