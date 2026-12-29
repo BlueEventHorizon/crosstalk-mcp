@@ -1,3 +1,4 @@
+mod local;
 mod mailbox;
 mod skill;
 mod store;
@@ -13,6 +14,7 @@ use rmcp::{
     service::{Peer, RequestContext},
     transport::{
         StreamableHttpClientTransport, stdio,
+        streamable_http_client::StreamableHttpClientTransportConfig,
         streamable_http_server::{
             StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
         },
@@ -76,13 +78,13 @@ static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
         ),
         spec(
             "register_agent",
-            "承認を得た名前を unique=true で予約して登録する。復帰用 token は他者に送らない。",
+            "承認を得た名前を unique=true で予約して登録する。",
             "name unique?",
         ),
         spec(
             "resume_agent",
-            "復帰用 token で以前の宛名を引き継ぐ。",
-            "token",
+            "認証済みの接続で以前の宛名に完全一致で復帰する。同名が複数あれば保留する。",
+            "name address?",
         ),
         spec(
             "list_agents",
@@ -257,17 +259,7 @@ async fn main() -> Result<()> {
         [mode, rest @ ..] if mode == "skill" => skill::run(rest)?,
         [mode, port, path] if mode == "http" => {
             let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?)).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .mode(0o600)
-                    .open(path)?;
-            }
-            let db = Connection::open(path)?;
+            let db = local::database(path.as_ref())?;
             store::init(&db)?;
             let hub = Arc::new(Hub {
                 db: Mutex::new(db),
@@ -288,12 +280,25 @@ async fn main() -> Result<()> {
                     Default::default(),
                     config,
                 );
+            let (_lease, auth) = local::publish(listener.local_addr()?.port(), path.as_ref())?;
+            let app = Router::new().route_service("/mcp", service).layer(
+                axum::middleware::from_fn_with_state(auth, local::authenticate),
+            );
             eprintln!("http://{}/mcp", listener.local_addr()?);
-            axum::serve(listener, Router::new().route_service("/mcp", service)).await?;
+            axum::serve(listener, app).await?;
         }
-        [mode, port] if mode == "stdio" => {
-            let url = format!("http://127.0.0.1:{}/mcp", port.parse::<u16>()?);
-            let upstream = ().serve(StreamableHttpClientTransport::from_uri(url)).await?;
+        [mode, port, rest @ ..] if mode == "stdio" && rest.len() <= 1 => {
+            let port = port.parse::<u16>()?;
+            let auth = local::connect(port, rest.first().map(std::path::Path::new))?;
+            let url = format!("http://127.0.0.1:{port}/mcp");
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header(auth);
+            let upstream =
+                ().serve(StreamableHttpClientTransport::with_client(client, config))
+                    .await?;
             Server::Relay(upstream.peer().clone())
                 .serve(stdio())
                 .await?
@@ -302,7 +307,7 @@ async fn main() -> Result<()> {
             upstream.cancel().await?;
         }
         _ => bail!(
-            "usage: crosstalk-mcp http PORT DATABASE | stdio PORT | skill --help | mailbox --help"
+            "usage: crosstalk-mcp http PORT DATABASE | stdio PORT [DATABASE] | skill --help | mailbox --help"
         ),
     }
     Ok(())

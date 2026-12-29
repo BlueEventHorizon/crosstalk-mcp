@@ -245,7 +245,7 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
     }
     if name == "register_agent" || name == "resume_agent" {
         ensure!(session.address.is_none(), "この接続は登録済みです");
-        let (address, secret) = if name == "register_agent" {
+        let address = if name == "register_agent" {
             let label = text("name")?;
             let unique = args["unique"].as_bool().unwrap_or(false);
             let tx = db;
@@ -259,10 +259,11 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
                 "この名前は使用中です。別の候補を確認してください"
             );
             let address = Uuid::new_v4().to_string();
-            let secret = Uuid::new_v4().to_string();
+            // 旧スキーマの NOT NULL UNIQUE 列は互換用。認証には利用しない。
+            let placeholder = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO agents VALUES(?,?,?)",
-                params![address, label, secret],
+                params![address, label, placeholder],
             )?;
             if unique {
                 tx.execute(
@@ -270,22 +271,28 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
                     params![label, address],
                 )?;
             }
-            (address, secret)
+            address
         } else {
-            let secret = text("token")?;
-            let address: String = db
-                .query_row(
-                    "SELECT address FROM active_agents WHERE secret=?",
-                    [secret],
-                    |r| r.get(0),
-                )
-                .map_err(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => anyhow::anyhow!("復帰できません"),
-                    _ => e.into(),
-                })?;
-            (address, secret.to_owned())
+            let label = text("name")?;
+            let mut stmt = db.prepare("SELECT address FROM active_agents WHERE name=? LIMIT 2")?;
+            let mut rows = stmt.query([label])?;
+            let address: String = rows
+                .next()?
+                .ok_or_else(|| anyhow::anyhow!("復帰先がありません"))?
+                .get(0)?;
+            ensure!(
+                rows.next()?.is_none(),
+                "同名の登録が複数あるため復帰できません"
+            );
+            if let Some(expected) = args.get("address") {
+                ensure!(
+                    expected.as_str() == Some(address.as_str()),
+                    "復帰先が変更されています"
+                );
+            }
+            address
         };
-        return Ok(Ready(json!({"address":address,"token":secret})));
+        return Ok(Ready(json!({"address":address})));
     }
     if name == "list_agents" {
         return Ok(Ready(directory(db, session, args)?));
@@ -424,8 +431,8 @@ mod tests {
             .is_err()
         );
         assert!(s.address.is_none());
-        execute(&mut db, &mut s, "resume_agent", &json!({"token":"two"})).unwrap();
-        assert_eq!(s.address.as_deref(), Some("b"));
+        assert!(execute(&mut db, &mut s, "resume_agent", &json!({"name":"same"})).is_err());
+        assert!(s.address.is_none());
     }
 
     #[test]

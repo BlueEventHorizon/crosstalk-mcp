@@ -159,7 +159,7 @@ mod tests {
             &mut db,
             &mut Session::default(),
             "resume_agent",
-            json!({"token":"before"}),
+            json!({"name":"legacy"}),
         );
         let current = list(&db).unwrap();
         assert!(current.iter().all(|r| r["inactive_days"] == 0));

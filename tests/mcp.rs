@@ -2,7 +2,9 @@ use rmcp::{
     RoleClient, ServiceExt,
     model::CallToolRequestParams,
     service::{Peer, RunningService},
-    transport::StreamableHttpClientTransport,
+    transport::{
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -15,6 +17,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_crosstalk-mcp");
 type Client = RunningService<RoleClient, ()>;
 async fn server(path: &Path) -> (Child, String) {
     let mut child = Command::new(BIN)
+        .env("HOME", std::fs::canonicalize(".temp").unwrap())
         .args(["http", "0"])
         .arg(path)
         .stderr(Stdio::piped())
@@ -30,7 +33,14 @@ async fn server(path: &Path) -> (Child, String) {
     (child, line.trim().to_owned())
 }
 async fn http(url: &str) -> Client {
-    ().serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
+    let port = url.rsplit(':').next().unwrap().split('/').next().unwrap();
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(format!(".temp/.crosstalk-mcp/{port}.json")).unwrap(),
+    )
+    .unwrap();
+    let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
+        .auth_header(record["bearer"].as_str().unwrap());
+    ().serve(StreamableHttpClientTransport::from_config(config))
         .await
         .unwrap()
 }
@@ -55,8 +65,23 @@ async fn scenario() {
     std::fs::create_dir_all(".temp").unwrap();
     let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
     let (mut hub, url) = server(&db).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::POST,
+        reqwest::Method::DELETE,
+    ] {
+        for wrong in [false, true] {
+            let mut req = client.request(method.clone(), &url);
+            if wrong {
+                req = req.bearer_auth("wrong");
+            }
+            assert_eq!(req.send().await.unwrap().status(), 401);
+        }
+    }
     let port = url.rsplit(':').next().unwrap().split('/').next().unwrap();
     let mut relay = Command::new(BIN)
+        .env("HOME", std::fs::canonicalize(".temp").unwrap())
         .args(["stdio", port])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -128,7 +153,9 @@ async fn scenario() {
     let second = call(&b, "register_agent", register("Claude Code")).await;
     let third = call(&c, "register_agent", register("Claude Code")).await;
     assert!(
-        first["token"].is_string() && second["address"].is_string() && third["address"].is_string()
+        first.get("token").is_none()
+            && second["address"].is_string()
+            && third["address"].is_string()
     );
     assert_ne!(second["address"], third["address"]);
     let agents = call(&a, "list_agents", json!({})).await;
@@ -277,8 +304,9 @@ async fn scenario() {
         json!([])
     );
     assert!(call(&resumed, "resume_agent", json!({"token":"invalid"})).await["error"].is_string());
-    let restored = call(&resumed, "resume_agent", json!({"token":first["token"]})).await;
+    let restored = call(&resumed, "resume_agent", json!({"name":"Codex"})).await;
     assert_eq!(restored["address"], first["address"]);
+    assert_eq!(restored, json!({"address":first["address"]}));
     assert_eq!(
         call(&resumed, "list_agents", json!({"status":"online"})).await["agents"][0]["is_self"],
         true
@@ -352,7 +380,7 @@ async fn manual_inbox_after_restart() {
             call(&receiver, "whoami", json!({})).await["registered"],
             false
         );
-        let restored = call(&receiver, "resume_agent", json!({"token":mailbox["token"]})).await;
+        let restored = call(&receiver, "resume_agent", json!({"name":"repo@claude#1"})).await;
         assert_eq!(restored["address"], mailbox["address"]);
         assert_eq!(
             call(&receiver, "whoami", json!({})).await["name"],
@@ -370,7 +398,7 @@ async fn manual_inbox_after_restart() {
             active["agents"],
             json!([{"name":"repo@claude#1","status":"online"}])
         );
-        let resumed = call(&another, "resume_agent", json!({"token":mailbox["token"]})).await;
+        let resumed = call(&another, "resume_agent", json!({"name":"repo@claude#1"})).await;
         assert_eq!(resumed["address"], mailbox["address"]);
         let unread = call(&receiver, "check_inbox", json!({})).await;
         assert_eq!(unread["items"].as_array().unwrap().len(), 1);
@@ -441,7 +469,7 @@ async fn mailbox_cleanup() {
         .unwrap();
     assert!(result.status.success());
     let rows = String::from_utf8(result.stdout).unwrap();
-    assert!(!rows.contains(owner["token"].as_str().unwrap()));
+    assert!(!rows.contains("token"));
     assert!(!rows.contains("元の会話"));
     let target = rows
         .lines()
@@ -464,7 +492,7 @@ async fn mailbox_cleanup() {
     assert!(!remove(true).output().await.unwrap().status.success());
     assert!(call(&a, "read_thread", thread.clone()).await["error"].is_string());
     assert_eq!(call(&a, "whoami", json!({})).await["registered"], false);
-    assert!(call(&a, "resume_agent", json!({"token":owner["token"]})).await["error"].is_string());
+    assert!(call(&a, "resume_agent", json!({"name":"repo@claude#1"})).await["error"].is_string());
     assert!(call(&b, "create_thread", request).await["error"].is_string());
     assert!(
         call(
@@ -492,7 +520,13 @@ async fn mailbox_cleanup() {
     let (mut hub, url) = server(&db).await;
     let session = http(&url).await;
     assert!(
-        call(&session, "resume_agent", json!({"token":owner["token"]})).await["error"].is_string()
+        call(
+            &session,
+            "resume_agent",
+            json!({"name":"repo@claude#1","address":owner["address"]})
+        )
+        .await["error"]
+            .is_string()
     );
     assert_eq!(
         call(&session, "list_agents", json!({"agent":"claude"})).await["agents"]
@@ -504,4 +538,86 @@ async fn mailbox_cleanup() {
     session.cancel().await.unwrap();
     hub.kill().await.unwrap();
     std::fs::remove_file(db).unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_stdio_startup() {
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::current_dir()
+        .unwrap()
+        .join(".temp")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&home).unwrap();
+    let db = home.join("shared.sqlite");
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let relay = || {
+        Command::new(BIN)
+            .env("HOME", &home)
+            .args(["stdio", &port])
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut a = relay();
+    let mut b = relay();
+    let (left, right) = tokio::join!(
+        ().serve((a.stdout.take().unwrap(), a.stdin.take().unwrap())),
+        ().serve((b.stdout.take().unwrap(), b.stdin.take().unwrap()))
+    );
+    let left = left.unwrap();
+    let right = right.unwrap();
+    let file = home.join(format!(".crosstalk-mcp/{port}.json"));
+    let record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(record["database"], json!(db.canonicalize().unwrap()));
+    // この試験専用の一時ホームで起動した常駐プロセスを後始末する。
+    struct Cleanup(rustix::process::Pid);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process(self.0, rustix::process::Signal::TERM);
+        }
+    }
+    let pid = record["pid"].as_i64().unwrap();
+    assert!(pid > 1);
+    let cleanup = Cleanup(rustix::process::Pid::from_raw(pid.try_into().unwrap()).unwrap());
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        file.parent().unwrap().metadata().unwrap().mode() & 0o777,
+        0o700
+    );
+    let registered = call(
+        &left,
+        "register_agent",
+        json!({"name":"test@codex#1","unique":true}),
+    )
+    .await;
+    assert!(registered["address"].is_string());
+    assert_eq!(
+        call(&right, "resume_agent", json!({"name":"test@codex#1"})).await,
+        registered
+    );
+    let other = home.join("other.sqlite");
+    std::fs::File::create(&other).unwrap();
+    let conflict = Command::new(BIN)
+        .env("HOME", &home)
+        .args(["stdio", &port])
+        .arg(&other)
+        .output()
+        .await
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("別のデータベース"));
+    left.cancel().await.unwrap();
+    right.cancel().await.unwrap();
+    a.wait().await.unwrap();
+    b.wait().await.unwrap();
+    drop(cleanup);
+    std::fs::remove_dir_all(home).unwrap();
 }
