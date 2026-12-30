@@ -103,7 +103,10 @@ class LocalResponses(BaseHTTPRequestHandler):
         if index:
             self.server.results.append(data['messages'])
         else:
-            self.server.loaded = '接続認証は中継が行う' in json.dumps(data['messages'], ensure_ascii=False)
+            messages = json.dumps(data['messages'], ensure_ascii=False)
+            self.server.loaded = all(text in messages for text in (
+                '接続認証は中継が行う', '### 初回送信の手順', 'This field is required',
+                '送信内容の承認は MCP の確認フォームで一度だけ受ける'))
         events = []
 
         def add(kind, **fields):
