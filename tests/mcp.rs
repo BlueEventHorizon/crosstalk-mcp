@@ -739,6 +739,94 @@ async fn concurrent_stdio_startup() {
         call(&right, "resume_agent", json!({"name":"test@codex#1"})).await,
         registered
     );
+    let mut c = relay();
+    let stale = Fixture
+        .serve((c.stdout.take().unwrap(), c.stdin.take().unwrap()))
+        .await
+        .unwrap();
+    let old = call(
+        &stale,
+        "register_agent",
+        json!({"name":"old@claude#1","unique":true}),
+    )
+    .await;
+    assert!(old["address"].is_string());
+    // 旧登録を参照している中継を残し、同じ名前を別の登録で再利用する。
+    let revision: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT revision FROM mailbox_state WHERE address=?",
+            [old["address"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        Command::new(BIN)
+            .args(["mailbox", "delete"])
+            .arg(&db)
+            .args(["--confirm", &revision])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut d = relay();
+    let replacement = Fixture
+        .serve((d.stdout.take().unwrap(), d.stdin.take().unwrap()))
+        .await
+        .unwrap();
+    let new = call(
+        &replacement,
+        "register_agent",
+        json!({"name":"old@claude#1","unique":true}),
+    )
+    .await;
+    assert!(new["address"].is_string() && new["address"] != old["address"]);
+    replacement.cancel().await.unwrap();
+    d.wait().await.unwrap();
+    // 中継を生かしたまま常駐プロセスだけを停止する。
+    drop(cleanup);
+    let lease = std::fs::File::open(&file).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lease.try_lock_shared().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("常駐サーバーの停止待ち");
+    drop(lease);
+    let (first, second) = tokio::join!(
+        call(&left, "whoami", json!({})),
+        call(&right, "whoami", json!({}))
+    );
+    let restarted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let new_pid = restarted["pid"].as_i64().unwrap();
+    assert!(new_pid > 1 && new_pid != pid);
+    let cleanup = Cleanup(rustix::process::Pid::from_raw(new_pid.try_into().unwrap()).unwrap());
+    for me in [first, second] {
+        assert_eq!(me["address"], registered["address"], "{me}");
+        assert_eq!(me["registered"], true);
+    }
+    assert_eq!(
+        call(&left, "list_agents", json!({})).await["agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        call(&stale, "whoami", json!({})).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("復帰できません")
+    );
+    assert_eq!(
+        call(&stale, "whoami", json!({})).await,
+        json!({"registered":false})
+    );
+    stale.cancel().await.unwrap();
+    c.wait().await.unwrap();
     let other = home.join("other.sqlite");
     std::fs::File::create(&other).unwrap();
     let conflict = Command::new(BIN)

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import signal
 from pathlib import Path
 from queue import Queue
 import subprocess as sp
@@ -113,6 +114,8 @@ class LocalResponses(BaseHTTPRequestHandler):
             model=data['model'], role='assistant', content=[], stop_reason=None,
             stop_sequence=None, usage=dict(input_tokens=100, output_tokens=1)))
         if index < len(self.server.steps):
+            if self.server.before_step:
+                self.server.before_step(index)
             name, args = self.server.steps[index]
             add('content_block_start', index=0, content_block=dict(type='tool_use',
                 name=PREFIX + name, id=f'toolu_local{index}', input={}))
@@ -135,8 +138,9 @@ class LocalResponses(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def claude(env, cwd, config, steps):
+def claude(env, cwd, config, steps, before_step=None):
     with ThreadingHTTPServer(('127.0.0.1', 0), LocalResponses) as mock:
+        mock.before_step = before_step
         mock.steps, mock.results, mock.index, mock.loaded = steps, [], 0, False
         Thread(target=mock.serve_forever, daemon=True).start()
         try:
@@ -160,6 +164,7 @@ def run(home, stack):
     codex_home = home / '.codex'
     codex_home.mkdir()
     env = dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(codex_home),
+               GIT_ALLOW_PROTOCOL='file',
                CLAUDE_CONFIG_DIR=str(home / '.claude'), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
                ANTHROPIC_API_KEY='local-placeholder', CLAUDE_CODE_MAX_RETRIES='0',
                OPENAI_BASE_URL='http://127.0.0.1:1', OPENAI_API_KEY='local-placeholder')
@@ -219,6 +224,33 @@ def run(home, stack):
     assert another['thread'] != thread
     assert call('read_thread', thread=thread) == history
     assert call('close_thread', thread=another['thread'])['closed']
+    # 同じ Claude Code の復帰と次の呼び出しの間に、試験用の常駐サーバーだけを停止する。
+    record = home / '.crosstalk-mcp' / f'{args[1]}.json'
+
+    def stop_original(index):
+        if index == 1:
+            hub.terminate()
+            hub.wait(timeout=5)
+
+    def stop_replacement():
+        data = json.loads(record.read_text())
+        pid = data['pid']
+        if pid != hub.pid and pid > 1 and data['database'] == str(db.resolve()):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    stack.callback(stop_replacement)
+    restored = claude(env, cwd, config, [
+        ('resume_agent', dict(name=reviewer)), ('whoami', {}),
+        ('read_thread', dict(thread=thread))], before_step=stop_original)
+    assert hub.poll() is not None and json.loads(record.read_text())['pid'] != hub.pid
+    assert restored[0]['address'] == restored[1]['address'] == target
+    assert restored[2]['messages'] == history['messages']
+    assert call('whoami')['address'] == sender
+    assert call('read_thread', thread=thread) == history
+    print('OK: Claude Code and Codex recovered their own mailboxes and history')
     print('OK: 4 messages, read receipts, isolated second mailbox, closed and separate threads')
 
 

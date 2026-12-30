@@ -7,6 +7,8 @@ description: CrossTalk MCP の登録名の検索・一覧表示、宛先の選�
 
 同一 Mac では stdio を優先する。利用先のリポジトリやフック設定を変更しない。接続の確認だけなら `whoami` で終了する。ツールが見つからないときは、サーバーの版と接続の確認を案内する。
 
+常駐サーバー停止時は稼働中の stdio 中継が次の操作で再接続し、同じメールボックスへの復帰を試みる。復帰失敗時は `whoami` と `list_agents` で確認し、同名の別登録へ自動で切り替えない。送信結果が不明な場合は再送せず、`list_threads` と `read_thread` で照合する。
+
 ## 名前から相手を探す
 
 検索だけなら登録せず `list_agents` を使う。全件は `{}`、名前の部分一致は `query`、プロジェクト名・AI の種類・役割名は `project`、`agent`、`role`、接続状態は `status`（`online` または `offline`）。指定した条件はすべて適用される。例えば「このプロジェクトで接続中の Claude」なら `{"project":"実際のプロジェクト名","agent":"claude","status":"online"}` を使う。

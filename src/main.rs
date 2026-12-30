@@ -1,22 +1,21 @@
 mod confirm;
 mod local;
 mod mailbox;
+mod relay;
 mod skill;
 mod store;
 
 use anyhow::{Result, bail, ensure};
 use axum::Router;
 use rmcp::{
-    RoleClient, RoleServer, ServerHandler, ServiceExt,
+    RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ErrorData,
-        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-        Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     },
-    service::{Peer, RequestContext},
+    service::RequestContext,
     transport::{
-        StreamableHttpClientTransport, stdio,
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        stdio,
         streamable_http_server::{
             StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
         },
@@ -38,7 +37,7 @@ struct Hub {
 
 enum Server {
     Local(Arc<Hub>, Arc<Mutex<store::Session>>),
-    Relay(Peer<RoleClient>),
+    Relay(Arc<relay::Relay>),
 }
 
 struct Spec {
@@ -173,7 +172,7 @@ fn validate(name: &str, args: &Value) -> Result<()> {
 impl Server {
     async fn run(&self, req: CallToolRequestParams) -> Result<CallToolResponse> {
         let (hub, session) = match self {
-            Self::Relay(peer) => return confirm::relay(peer, req).await,
+            Self::Relay(relay) => return relay.call(req).await,
             Self::Local(h, s) => (h, s),
         };
         let args = Value::Object(req.arguments.unwrap_or_default());
@@ -302,25 +301,13 @@ async fn main() -> Result<()> {
         }
         [mode, port, rest @ ..] if mode == "stdio" && rest.len() <= 1 => {
             let port = port.parse::<u16>()?;
-            let auth = local::connect(port, rest.first().map(std::path::Path::new))?;
-            let url = format!("http://127.0.0.1:{port}/mcp");
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
-            let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header(auth);
-            let upstream = ClientConfig::new(
-                Default::default(),
-                Implementation::new("crosstalk-stdio", env!("CARGO_PKG_VERSION")),
-            )
-            .serve(StreamableHttpClientTransport::with_client(client, config))
-            .await?;
-            Server::Relay(upstream.peer().clone())
+            let relay = Arc::new(relay::Relay::start(port, rest.first().map(Into::into)).await?);
+            Server::Relay(relay.clone())
                 .serve(stdio())
                 .await?
                 .waiting()
                 .await?;
-            upstream.cancel().await?;
+            relay.close().await?;
         }
         _ => bail!(
             "usage: crosstalk-mcp http PORT DATABASE | stdio PORT [DATABASE] | skill --help | mailbox --help"

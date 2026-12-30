@@ -26,6 +26,10 @@ codex mcp get crosstalk
 
 最初の接続で常駐サーバーが自動起動する。各クライアントを閉じても常駐を続ける。再接続時は起動済みのサーバーを共有する。同じポートで指定した保存先が異なる場合は接続しない。`stdio 58120` のように保存先を省略した場合は起動済みのサーバーにだけ接続する。
 
+常駐サーバーが停止しても、stdio 中継が生きていれば次のツール呼び出しで再接続する。保存先を指定していれば、複数の中継が同時に検出しても一つだけが起動する。中継は元の登録名と `address` が一致するメールボックスに復帰する。復帰できなければ `whoami` と `list_agents` で登録状況を確認する。
+
+通信中に切断され、送信結果が不明な場合は自動再送しない。`list_threads` と `read_thread` で先に履歴を確認する。再起動前の未確定の送信確認は失効する。TCP 直接接続や stdio 中継自体の終了はこの自動復旧の対象外。
+
 ### TCP 直接接続が必要な場合
 
 手動起動は `./target/release/crosstalk-mcp http 58120 .temp/crosstalk.sqlite`。待受先は `http://127.0.0.1:58120/mcp`。手動起動したターミナルでは Ctrl+C で停止できる。自動起動した場合は `lsof -nP -iTCP:58120 -sTCP:LISTEN` で対象の常駐プロセスを確認して停止する。
@@ -158,6 +162,7 @@ codex mcp remove crosstalk
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 tests/lost_reply.py
 python3 -m unittest discover -s tests
 ```
 
