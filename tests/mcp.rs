@@ -119,24 +119,7 @@ async fn round_trip() {
         .await
         .expect("試験時間超過");
 }
-async fn scenario() {
-    std::fs::create_dir_all(".temp").unwrap();
-    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
-    let (mut hub, url) = server(&db).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    for method in [
-        reqwest::Method::GET,
-        reqwest::Method::POST,
-        reqwest::Method::DELETE,
-    ] {
-        for wrong in [false, true] {
-            let mut req = client.request(method.clone(), &url);
-            if wrong {
-                req = req.bearer_auth("wrong");
-            }
-            assert_eq!(req.send().await.unwrap().status(), 401);
-        }
-    }
+async fn stdio_client(url: &str) -> (Child, Client) {
     let port = url.rsplit(':').next().unwrap().split('/').next().unwrap();
     let mut relay = Command::new(BIN)
         .env("HOME", std::fs::canonicalize(".temp").unwrap())
@@ -155,12 +138,40 @@ async fn scenario() {
         )
         .await
         .unwrap();
+    (relay, a)
+}
+async fn scenario() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::POST,
+        reqwest::Method::DELETE,
+    ] {
+        for wrong in [false, true] {
+            let mut req = client.request(method.clone(), &url);
+            if wrong {
+                req = req.bearer_auth("wrong");
+            }
+            assert_eq!(req.send().await.unwrap().status(), 401);
+        }
+    }
+    let (mut relay, a) = stdio_client(&url).await;
     let b = http(&url).await;
     let c = http(&url).await;
     assert_eq!(a.list_all_tools().await.unwrap().len(), 14);
     assert_eq!(
         call(&a, "whoami", json!({})).await,
         json!({"registered":false})
+    );
+    assert_eq!(
+        a.call_tool(scoped(json!("unexpected"), "whoami", json!({})))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
     );
     assert!(call(&a, "list_threads", json!({})).await["error"].is_string());
     let x = http(&url).await;
@@ -844,4 +855,92 @@ async fn concurrent_stdio_startup() {
     b.wait().await.unwrap();
     drop(cleanup);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+fn scoped(id: Value, name: &'static str, args: Value) -> CallToolRequestParams {
+    let mut req =
+        CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+    req.meta = Some(serde_json::from_value(json!({"threadId":id})).unwrap());
+    req
+}
+
+#[tokio::test]
+async fn shared_stdio_isolates_confirmations() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let observer = http(&url).await;
+    let recipient = call(&observer, "register_agent", json!({"name":"Claude Code"})).await;
+    let (mut child, shared) = stdio_client(&url).await;
+    let register = |id: &str| {
+        scoped(
+            json!(id),
+            "register_agent",
+            json!({"name":id,"unique":true}),
+        )
+    };
+    let (a, b) = tokio::join!(
+        shared.call_tool(register("a")),
+        shared.call_tool(register("b"))
+    );
+    let address = |r: rmcp::model::CallToolResult| {
+        r.structured_content.unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (a, b) = (address(a.unwrap()), address(b.unwrap()));
+    assert_ne!(a, b);
+    for id in [json!(""), json!(" "), json!(null), json!(5)] {
+        assert_eq!(
+            shared
+                .call_tool(scoped(id, "whoami", json!({})))
+                .await
+                .unwrap()
+                .is_error,
+            Some(true)
+        );
+    }
+    assert!(call(&shared, "whoami", json!({})).await["error"].is_string());
+    let draft = |id: &str| {
+        scoped(
+            json!(id),
+            "create_thread",
+            json!({"to":recipient["address"],"subject":"設計","body":"依頼\n補足"}),
+        )
+    };
+    let first = preview_message(&shared, &draft("a")).await;
+    let second = preview_message(&shared, &draft("b")).await;
+    let wrong = answer(draft("b"), first.clone(), "送信");
+    assert_eq!(shared.call_tool(wrong).await.unwrap().is_error, Some(true));
+    assert_eq!(
+        call(&observer, "list_threads", json!({})).await["threads"],
+        json!([])
+    );
+    for (id, state) in [("a", first), ("b", second)] {
+        let sent = shared
+            .call_tool(answer(draft(id), state, "送信"))
+            .await
+            .unwrap();
+        assert!(sent.structured_content.unwrap()["thread"].is_number());
+    }
+    let items = call(&observer, "check_inbox", json!({})).await;
+    assert_eq!(items["items"][0]["sender"], a);
+    assert_eq!(items["items"][1]["sender"], b);
+    shared.cancel().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(child.wait().await.unwrap().success());
+        loop {
+            let offline = call(&observer, "list_agents", json!({"status":"offline"})).await;
+            if offline["agents"].as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("中継終了時に各会話の接続が解放されていません");
+    observer.cancel().await.unwrap();
+    hub.kill().await.unwrap();
+    std::fs::remove_file(db).unwrap();
 }

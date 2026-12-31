@@ -170,9 +170,13 @@ fn validate(name: &str, args: &Value) -> Result<()> {
 }
 
 impl Server {
-    async fn run(&self, req: CallToolRequestParams) -> Result<CallToolResponse> {
+    async fn run(
+        &self,
+        req: CallToolRequestParams,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse> {
         let (hub, session) = match self {
-            Self::Relay(relay) => return relay.call(req).await,
+            Self::Relay(relay) => return relay.call(req, ctx.meta.get("threadId")).await,
             Self::Local(h, s) => (h, s),
         };
         let args = Value::Object(req.arguments.unwrap_or_default());

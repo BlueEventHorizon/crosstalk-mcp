@@ -65,16 +65,18 @@ def codex(stack, env, cwd):
     skills = rpc('skills/list', {'cwds': [str(cwd)]})
     assert any(s['name'] == 'crosstalk' and s['enabled']
                for item in skills['data'] for s in item['skills'])
-    tid = rpc('thread/start', dict(ephemeral=True, cwd=str(cwd)))['thread']['id']
-    status = rpc('mcpServerStatus/list', dict(serverName='crosstalk', threadId=tid))
-    assert 'whoami' in status['data'][0]['tools']
+    def conversation():
+        tid = rpc('thread/start', dict(ephemeral=True, cwd=str(cwd)))['thread']['id']
+        status = rpc('mcpServerStatus/list', dict(serverName='crosstalk', threadId=tid))
+        assert 'whoami' in status['data'][0]['tools']
 
-    def call(tool, **args):
-        reply = rpc('mcpServer/tool/call', dict(server='crosstalk', threadId=tid,
-                                               tool=tool, arguments=args))
-        assert not reply.get('isError'), tool
-        return reply['structuredContent']
-    return call
+        def call(tool, *, expect_error=False, **args):
+            reply = rpc('mcpServer/tool/call', dict(server='crosstalk', threadId=tid,
+                                                   tool=tool, arguments=args))
+            assert bool(reply.get('isError')) == expect_error, tool
+            return reply['structuredContent']
+        return call
+    return conversation
 
 
 def tool_result(messages, call_id):
@@ -180,9 +182,16 @@ def run(home, stack):
     config = json.dumps({'mcpServers': {'crosstalk': dict(command=str(BIN), args=args)}})
     (codex_home / 'config.toml').write_text(
         f'[mcp_servers.crosstalk]\ncommand = {json.dumps(str(BIN))}\nargs = {json.dumps(args)}\n')
-    call = codex(stack, env, cwd)
+    conversation = codex(stack, env, cwd)
+    call = conversation()
     assert not call('whoami')['registered']
     sender = call('register_agent', name='project@codex#1', unique=True)['address']
+    # 同じ App Server・同じ作業場所で新しい会話を開始する。
+    second = conversation()
+    assert second('whoami') == {'registered': False}, '先の会話の登録が引き継がれています'
+    second_address = second('register_agent', name='project@codex#2', unique=True)['address']
+    assert second_address != sender
+    assert call('whoami')['address'] == sender
     reviewer = 'project@claude#1'
     observer = 'project@claude#2'
     for name in (reviewer, observer):
@@ -193,6 +202,9 @@ def run(home, stack):
     target = next(a['address'] for a in agents if a['name'] == reviewer)
     sent = call('create_thread', to=target, subject='local-test', body='review-request')
     thread = sent['thread']
+    assert second('list_threads')['threads'] == []
+    assert 'error' in second('read_thread', thread=thread, expect_error=True)
+    assert 'error' in second('send_message', thread=thread, body='forbidden', expect_error=True)
     # 別の起動から同じ宛名へ復帰し、ユーザーによる新着確認の指示を模擬する。
     for after, expected, answer in [(sent['seq'], 'review-request', 'question'),
                                     (None, 'clarification', 'review-result')]:
@@ -253,6 +265,8 @@ def run(home, stack):
     assert restored[2]['messages'] == history['messages']
     assert call('whoami')['address'] == sender
     assert call('read_thread', thread=thread) == history
+    assert second('whoami')['address'] == second_address
+    assert 'error' in second('read_thread', thread=thread, expect_error=True)
     print('OK: Claude Code and Codex recovered their own mailboxes and history')
     print('OK: 4 messages, read receipts, isolated second mailbox, closed and separate threads')
 

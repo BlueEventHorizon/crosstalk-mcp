@@ -1,6 +1,6 @@
 //! stdio 接続を維持したまま、停止した常駐サーバーとの接続を張り直す。
 use crate::{confirm, local};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, CallToolResponse, ClientConfig, Implementation},
@@ -9,8 +9,8 @@ use rmcp::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 type Upstream = RunningService<RoleClient, ClientConfig>;
@@ -27,10 +27,53 @@ struct State {
     mailbox: Option<(String, String)>,
 }
 
+// Codex は同じ stdio を複数の会話で共有する。threadId は会話の振り分けにのみ使う。
+type Conversation = Arc<Mutex<State>>;
+
+#[derive(Default)]
+enum Sessions {
+    #[default]
+    Empty,
+    Single(Conversation),
+    Shared(HashMap<String, Conversation>),
+}
+
+impl Sessions {
+    fn select(&mut self, id: Option<&Value>) -> Result<Conversation> {
+        match id {
+            Some(value) => {
+                let id = value
+                    .as_str()
+                    .context("threadId は文字列で指定してください")?;
+                ensure!(
+                    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control),
+                    "threadId が不正です"
+                );
+                if matches!(self, Self::Empty) {
+                    *self = Self::Shared(HashMap::new());
+                }
+                let Self::Shared(sessions) = self else {
+                    bail!("threadId のない接続と混在できません。MCP を再接続してください");
+                };
+                Ok(sessions.entry(id.to_owned()).or_default().clone())
+            }
+            None => {
+                if matches!(self, Self::Empty) {
+                    *self = Self::Single(Conversation::default());
+                }
+                let Self::Single(session) = self else {
+                    bail!("共有接続で threadId が欠落しています");
+                };
+                Ok(session.clone())
+            }
+        }
+    }
+}
+
 pub struct Relay {
     port: u16,
     db: Option<PathBuf>,
-    state: Mutex<State>,
+    sessions: Mutex<Sessions>,
 }
 
 impl Relay {
@@ -38,17 +81,21 @@ impl Relay {
         let relay = Self {
             port,
             db,
-            state: Mutex::default(),
+            sessions: Mutex::default(),
         };
-        relay.ensure_link(&mut *relay.state.lock().await).await?;
+        // 起動時に保存先と稼働状態を確認し、上流の MCP セッションは会話の初回操作で作る。
+        relay.auth().await?;
         Ok(relay)
     }
 
-    async fn ensure_link(&self, state: &mut State) -> Result<Arc<Link>> {
+    async fn auth(&self) -> Result<String> {
         let (port, db) = (self.port, self.db.clone());
-        // 起動ロックの待機やプロセス生成は Tokio のワーカー外で行う。
-        let auth =
-            tokio::task::spawn_blocking(move || local::connect(port, db.as_deref())).await??;
+        tokio::task::spawn_blocking(move || local::connect(port, db.as_deref())).await?
+    }
+
+    async fn ensure_link(&self, state: &mut State) -> Result<Arc<Link>> {
+        let port = self.port;
+        let auth = self.auth().await?;
         if state
             .link
             .as_ref()
@@ -95,8 +142,13 @@ impl Relay {
         Ok(state.link.as_ref().unwrap().clone())
     }
 
-    pub async fn call(&self, req: CallToolRequestParams) -> Result<CallToolResponse> {
-        let mut state = self.state.lock().await;
+    pub async fn call(
+        &self,
+        req: CallToolRequestParams,
+        thread_id: Option<&Value>,
+    ) -> Result<CallToolResponse> {
+        let session = self.sessions.lock().await.select(thread_id)?;
+        let mut state = session.lock().await;
         let name = req.name.as_ref();
         let binding = matches!(name, "register_agent" | "resume_agent");
         let link = self.ensure_link(&mut state).await?;
@@ -135,7 +187,7 @@ impl Relay {
             {
                 let mut state = match guard {
                     Some(s) => s,
-                    None => self.state.lock().await,
+                    None => session.lock().await,
                 };
                 if state.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &link)) {
                     state.link = None;
@@ -163,11 +215,27 @@ impl Relay {
     }
 
     pub async fn close(&self) -> Result<()> {
-        if let Some(link) = self.state.lock().await.link.take()
-            && let Ok(link) = Arc::try_unwrap(link)
-        {
-            link.service.cancel().await?;
+        let sessions = std::mem::take(&mut *self.sessions.lock().await);
+        let mut tasks = tokio::task::JoinSet::new();
+        let all: Vec<_> = match sessions {
+            Sessions::Empty => return Ok(()),
+            Sessions::Single(session) => vec![session],
+            Sessions::Shared(map) => map.into_values().collect(),
+        };
+        for session in all {
+            tasks.spawn(async move {
+                if let Some(link) = session.lock().await.link.take()
+                    && let Ok(link) = Arc::try_unwrap(link)
+                {
+                    link.service.cancel().await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
         }
-        Ok(())
+        let mut result = Ok(());
+        while let Some(task) = tasks.join_next().await {
+            result = result.and(task?);
+        }
+        result
     }
 }

@@ -136,9 +136,9 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse> {
         if req.name != "create_thread" {
-            return self.run(req).await;
+            return self.run(req, ctx).await;
         }
-        let response = self.run(req.clone()).await?;
+        let response = self.run(req.clone(), ctx).await?;
         let CallToolResponse::InputRequired(form) = response else {
             return Ok(response);
         };
@@ -169,7 +169,7 @@ impl Server {
             tokio::time::timeout(TTL, ctx.peer.create_elicitation(elicit.params)).await??;
         req.request_state = form.request_state;
         req.input_responses = Some([("review".into(), serde_json::to_value(answer)?)].into());
-        self.run(req).await
+        self.run(req, ctx).await
     }
 }
 
