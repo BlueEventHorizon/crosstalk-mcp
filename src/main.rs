@@ -1,3 +1,4 @@
+mod approval;
 mod confirm;
 mod local;
 mod mailbox;
@@ -98,13 +99,23 @@ static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
             "before?",
         ),
         spec(
+            "list_approvals",
+            "自分の有効な通信許可を宛名・address・失効日時（Unix秒）付きで一覧する。",
+            "",
+        ),
+        spec(
+            "revoke_approval",
+            "ユーザーの指示で指定した相手との通信許可を取り消す。address は相手の UUID。",
+            "address",
+        ),
+        spec(
             "create_thread",
-            "宛先・件名・本文をユーザーに提示し、「送信」の場合だけ新規スレッドを作る。修正時は変更案を再提示する。",
+            "宛先・件名・本文の全文を事前表示して新規スレッドを作る。通信許可がなければ確認する。",
             "to subject body",
         ),
         spec(
             "send_message",
-            "参加中のスレッドに返信する。",
+            "宛先・件名・本文の全文を事前表示して返信する。通信許可がなければ確認する。",
             "thread body",
         ),
         spec(
@@ -197,12 +208,14 @@ impl Server {
                 let mut me = s
                     .lock()
                     .map_err(|_| anyhow::anyhow!("接続を利用できません"))?;
-                if name == "create_thread"
-                    && let Some(response) = me.review(&db, &input, state, responses)?
+                // 確認の要否と発言保存の間に、別接続からの取り消しを割り込ませない。
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if matches!(name.as_ref(), "create_thread" | "send_message")
+                    && let Some(response) = me.review(&tx, &input, state, responses)?
                 {
                     return Ok(Some(response));
                 }
-                let out = store::execute(&mut db, &mut me, &name, &input)?;
+                let out = store::execute_transaction(tx, &mut me, &name, &input)?;
                 if matches!(out, store::Outcome::Changed(_)) {
                     h.changes.send_replace(());
                 }

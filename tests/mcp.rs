@@ -33,7 +33,7 @@ impl ClientHandler for Fixture {
         let ElicitRequestParams::FormElicitationParams { message, .. } = req else {
             panic!()
         };
-        assert!(message.contains("初回の送信内容"));
+        assert!(message.contains("24時間"));
         Ok(ElicitResult::new(ElicitationAction::Accept).with_content(json!({"decision":"送信"})))
     }
 }
@@ -78,6 +78,9 @@ fn answer(req: CallToolRequestParams, state: String, decision: &str) -> CallTool
     )
 }
 async fn preview_message(client: &Peer<RoleClient>, req: &CallToolRequestParams) -> String {
+    preview_for(client, req, &req.arguments.as_ref().unwrap()["to"]).await
+}
+async fn preview_for(client: &Peer<RoleClient>, req: &CallToolRequestParams, to: &Value) -> String {
     let CallToolResponse::InputRequired(form) = client.call_tool_once(req.clone()).await.unwrap()
     else {
         panic!("確認要求が必要です")
@@ -86,7 +89,7 @@ async fn preview_message(client: &Peer<RoleClient>, req: &CallToolRequestParams)
     let msg = form_json["inputRequests"]["review"]["params"]["message"]
         .as_str()
         .unwrap();
-    let to = &req.arguments.as_ref().unwrap()["to"].as_str().unwrap();
+    let to = to.as_str().unwrap();
     assert!(msg.ends_with(&format!(
         "宛先：Claude Code（{to}）\n件名：設計\n本文：\n依頼\n補足"
     )));
@@ -161,7 +164,7 @@ async fn scenario() {
     let (mut relay, a) = stdio_client(&url).await;
     let b = http(&url).await;
     let c = http(&url).await;
-    assert_eq!(a.list_all_tools().await.unwrap().len(), 14);
+    assert_eq!(a.list_all_tools().await.unwrap().len(), 16);
     assert_eq!(
         call(&a, "whoami", json!({})).await,
         json!({"registered":false})
@@ -941,6 +944,203 @@ async fn shared_stdio_isolates_confirmations() {
     .await
     .expect("中継終了時に各会話の接続が解放されていません");
     observer.cancel().await.unwrap();
+    hub.kill().await.unwrap();
+    std::fs::remove_file(db).unwrap();
+}
+
+#[tokio::test]
+async fn address_approval_lifecycle() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let (mut child, a) = stdio_client(&url).await;
+    let b = http(&url).await;
+    let sender = call(&a, "register_agent", json!({"name":"A"})).await;
+    let recipient = call(&b, "register_agent", json!({"name":"Claude Code"})).await;
+    let to = &recipient["address"];
+    let new_thread = json!({"to":to,"subject":"設計","body":"依頼\n補足"});
+    let created = call(&a, "create_thread", new_thread.clone()).await;
+    let first = created["thread"].as_i64().unwrap();
+    let admin = rusqlite::Connection::open(&db).unwrap();
+    let expire = |seconds: i64| {
+        admin
+            .execute("UPDATE approvals SET expires=unixepoch()+?", [seconds])
+            .unwrap();
+    };
+    expire(60);
+    let listed = call(&a, "list_approvals", json!({})).await;
+    assert_eq!(listed["approvals"][0]["address"], *to);
+    let reverse = call(&b, "list_approvals", json!({})).await;
+    assert_eq!(reverse["approvals"][0]["address"], sender["address"]);
+    assert_eq!(
+        reverse["approvals"][0]["expires_at"],
+        listed["approvals"][0]["expires_at"]
+    );
+    for (tool, args, field) in [
+        ("send_message", json!({"thread":first,"body":"回答"}), "seq"),
+        (
+            "create_thread",
+            json!({"to":sender["address"],"subject":"別件","body":"質問"}),
+            "thread",
+        ),
+    ] {
+        expire(60);
+        let request =
+            CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+        let CallToolResponse::Complete(sent) = b.call_tool_once(request).await.unwrap() else {
+            panic!("逆方向の送信で再確認された");
+        };
+        assert!(sent.structured_content.unwrap()[field].is_number());
+        let left = call(&a, "list_approvals", json!({})).await;
+        let right = call(&b, "list_approvals", json!({})).await;
+        assert_eq!(
+            left["approvals"][0]["expires_at"],
+            right["approvals"][0]["expires_at"]
+        );
+        assert!(
+            left["approvals"][0]["expires_at"].as_i64().unwrap()
+                >= listed["approvals"][0]["expires_at"].as_i64().unwrap() + 86340
+        );
+    }
+    expire(60);
+    let req = CallToolRequestParams::new("create_thread")
+        .with_arguments(new_thread.as_object().unwrap().clone());
+    let CallToolResponse::Complete(sent) = a.call_tool_once(req.clone()).await.unwrap() else {
+        panic!("別スレッドで再確認された")
+    };
+    let second = sent.structured_content.unwrap()["thread"].as_i64().unwrap();
+    assert_ne!(first, second);
+    let renewed = call(&a, "list_approvals", json!({})).await;
+    assert!(
+        renewed["approvals"][0]["expires_at"].as_i64().unwrap()
+            >= listed["approvals"][0]["expires_at"].as_i64().unwrap() + 86340
+    );
+    expire(0);
+    assert_eq!(
+        call(&a, "list_approvals", json!({})).await["approvals"],
+        json!([])
+    );
+    let reply = CallToolRequestParams::new("send_message").with_arguments(
+        json!({"thread":first,"body":"依頼\n補足"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let state = preview_for(&a, &reply, to).await;
+    let cancelled = a
+        .call_tool(answer(reply.clone(), state, "キャンセル"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.structured_content.unwrap()["sent"], false);
+    assert_eq!(
+        call(&a, "list_approvals", json!({})).await["approvals"],
+        json!([])
+    );
+    let pending = preview_for(&a, &reply, to).await;
+    let other = http(&url).await;
+    assert_eq!(
+        call(
+            &other,
+            "resume_agent",
+            json!({"name":"A","address":sender["address"]})
+        )
+        .await["address"],
+        sender["address"]
+    );
+    call(&other, "create_thread", new_thread).await;
+    assert_eq!(
+        call(&b, "revoke_approval", json!({"address":sender["address"]})).await["revoked"],
+        true
+    );
+    for client in [&a, &b] {
+        assert_eq!(
+            call(client, "list_approvals", json!({})).await["approvals"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        a.call_tool(answer(reply.clone(), pending, "送信"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    let history = call(&a, "read_thread", json!({"thread":first})).await;
+    assert_eq!(history["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(history["messages"][1]["body"], "回答");
+    let state = preview_for(&a, &reply, to).await;
+    assert!(
+        a.call_tool(answer(reply, state, "送信"))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["seq"]
+            .is_number()
+    );
+    assert_eq!(
+        call(&a, "revoke_approval", json!({"address":to})).await["revoked"],
+        true
+    );
+    let token = preview_message(&a, &req).await;
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_message BEFORE INSERT ON messages
+                         BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        a.call_tool(answer(req.clone(), token, "送信"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    assert_eq!(
+        call(&a, "list_approvals", json!({})).await["approvals"],
+        json!([])
+    );
+    admin.execute_batch("DROP TRIGGER fail_message").unwrap();
+    let token = preview_message(&a, &req).await;
+    assert!(
+        a.call_tool(answer(req, token, "送信"))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["thread"]
+            .is_number()
+    );
+    admin
+        .execute(
+            "UPDATE mailbox_state SET deleted=1 WHERE address=?",
+            [to.as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        admin
+            .query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let replacement = http(&url).await;
+    let new_recipient = call(
+        &replacement,
+        "register_agent",
+        json!({"name":"Claude Code"}),
+    )
+    .await;
+    assert_ne!(new_recipient["address"], *to);
+    let retry = CallToolRequestParams::new("create_thread").with_arguments(
+        json!({"to":new_recipient["address"],"subject":"設計","body":"依頼\n補足"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    preview_message(&a, &retry).await;
+    replacement.cancel().await.unwrap();
+    other.cancel().await.unwrap();
+    a.cancel().await.unwrap();
+    b.cancel().await.unwrap();
+    child.kill().await.unwrap();
     hub.kill().await.unwrap();
     std::fs::remove_file(db).unwrap();
 }

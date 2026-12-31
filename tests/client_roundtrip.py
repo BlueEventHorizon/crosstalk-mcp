@@ -46,7 +46,7 @@ def codex(stack, env, cwd):
         ident = next(ids)
         print(json.dumps(dict(id=ident, method=method, params=params)), file=proc.stdin, flush=True)
         reply = replies.get(timeout=25)
-        if params.get('tool') == 'create_thread':
+        if params.get('tool') == 'create_thread' and params['arguments']['subject'] == 'local-test':
             assert reply.get('method') == 'mcpServer/elicitation/request', list(reply)
             form = reply['params']
             assert form['serverName'] == 'crosstalk'
@@ -107,7 +107,7 @@ class LocalResponses(BaseHTTPRequestHandler):
         else:
             messages = json.dumps(data['messages'], ensure_ascii=False)
             self.server.loaded = all(text in messages for text in (
-                '接続認証は中継が行う', '### 初回送信の手順', 'This field is required',
+                '接続認証は中継が行う', '### 送信の手順', 'This field is required',
                 '送信内容の承認は MCP の確認フォームで一度だけ受ける'))
         events = []
 
@@ -201,6 +201,8 @@ def run(home, stack):
     assert len(agents) == 2
     target = next(a['address'] for a in agents if a['name'] == reviewer)
     sent = call('create_thread', to=target, subject='local-test', body='review-request')
+    assert [a['address'] for a in call('list_approvals')['approvals']] == [target]
+    assert second('list_approvals')['approvals'] == []
     thread = sent['thread']
     assert second('list_threads')['threads'] == []
     assert 'error' in second('read_thread', thread=thread, expect_error=True)
@@ -265,6 +267,7 @@ def run(home, stack):
     assert restored[2]['messages'] == history['messages']
     assert call('whoami')['address'] == sender
     assert call('read_thread', thread=thread) == history
+    assert [a['address'] for a in call('list_approvals')['approvals']] == [target]
     assert second('whoami')['address'] == second_address
     assert 'error' in second('read_thread', thread=thread, expect_error=True)
     print('OK: Claude Code and Codex recovered their own mailboxes and history')

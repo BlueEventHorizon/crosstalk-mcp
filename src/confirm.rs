@@ -1,4 +1,5 @@
 use crate::Server;
+use crate::approval;
 use crate::store::{Session, field};
 use anyhow::{Context, Result, ensure};
 use rmcp::{
@@ -18,7 +19,28 @@ use uuid::Uuid;
 pub struct Draft {
     token: String,
     args: Value,
+    recipient: String,
+    generation: i64,
     created: Instant,
+}
+
+// 返信の宛先・件名はクライアントの申告を使わず、参加中のスレッドから取得する。
+fn destination(db: &Connection, me: &str, args: &Value) -> Result<(String, String)> {
+    if let Some(thread) = args["thread"].as_i64() {
+        let (to, subject, closed): (String, String, bool) = db
+            .query_row(
+                "SELECT CASE WHEN a=?1 THEN b ELSE a END,subject,closed
+             FROM threads WHERE id=?2 AND ?1 IN (a,b)",
+                (me, thread),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .context("参照可能なスレッドがありません")?;
+        ensure!(!closed, "終了済みです");
+        Ok((to, subject))
+    } else {
+        Ok((field(args, "to")?.into(), field(args, "subject")?.into()))
+    }
 }
 
 impl Session {
@@ -45,7 +67,10 @@ impl Session {
             );
             let draft = self.pending.take().unwrap();
             ensure!(
-                draft.created.elapsed() < TTL && draft.args == *args,
+                draft.created.elapsed() < TTL
+                    && draft.args == *args
+                    && draft.recipient == destination(db, me, args)?.0
+                    && draft.generation == approval::state(db, me, &draft.recipient)?.1,
                 "送信内容を再確認してください"
             );
             let answer = answers.as_ref().and_then(|a| a.get("review"));
@@ -53,7 +78,10 @@ impl Session {
                 .filter(|a| a["action"] == "accept")
                 .and_then(|a| a["content"]["decision"].as_str());
             let status = match decision {
-                Some("送信") => return Ok(None),
+                Some("送信") => {
+                    approval::renew(db, me, &draft.recipient)?;
+                    return Ok(None);
+                }
                 Some("修正") => "revise",
                 _ => "cancelled",
             };
@@ -61,23 +89,28 @@ impl Session {
                 CallToolResult::structured(json!({"sent":false,"status":status})).into(),
             ));
         }
-        let to = field(args, "to")?;
+        let (to, subject) = destination(db, me, args)?;
         ensure!(to != me, "自分自身を宛先にできません");
         let name: String = db
             .query_row(
                 "SELECT name FROM active_agents WHERE address=?",
-                [to],
+                [&to],
                 |row| row.get(0),
             )
             .optional()?
             .context("宛先がありません")?;
-        let subject = field(args, "subject")?;
         let body = field(args, "body")?;
+        let (active, generation) = approval::state(db, me, &to)?;
+        self.pending = None;
+        if active {
+            approval::renew(db, me, &to)?;
+            return Ok(None);
+        }
         let mut requests = InputRequests::new();
         let params = ElicitRequestParams::FormElicitationParams {
             meta: None,
             message: format!(
-                "初回の送信内容を確認してください。修正の場合は送信せず、変更後に再提示します。\n宛先：{name}（{to}）\n件名：{subject}\n本文：\n{body}"
+                "送信すると双方が新規スレッドの作成・返信を再確認なしで行えます。どちらが送信しても、その時点から24時間有効です。双方から取り消せます。\n宛先：{name}（{to}）\n件名：{subject}\n本文：\n{body}"
             ),
             requested_schema: serde_json::from_value(json!({
                 "type":"object",
@@ -96,6 +129,8 @@ impl Session {
         self.pending = Some(Draft {
             token: token.clone(),
             args: args.clone(),
+            recipient: to,
+            generation,
             created: Instant::now(),
         });
         Ok(Some(
@@ -105,7 +140,7 @@ impl Session {
 }
 
 const TTL: Duration = Duration::from_secs(300);
-pub const META: &str = "crosstalk/review";
+pub const META: &str = "crosstalk/address-review-v1";
 
 // 常駐サーバーとの HTTP 接続は登録状態を保つため initialize を使う。
 // この区間だけ確認要求を結果のメタデータで運ぶ。
@@ -113,7 +148,7 @@ pub async fn relay(
     peer: &Peer<RoleClient>,
     req: CallToolRequestParams,
 ) -> Result<CallToolResponse> {
-    if req.name == "create_thread" {
+    if matches!(req.name.as_ref(), "create_thread" | "send_message") {
         ensure!(
             peer.peer_info()
                 .as_ref()
@@ -135,7 +170,7 @@ impl Server {
         mut req: CallToolRequestParams,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse> {
-        if req.name != "create_thread" {
+        if !matches!(req.name.as_ref(), "create_thread" | "send_message") {
             return self.run(req, ctx).await;
         }
         let response = self.run(req.clone(), ctx).await?;
@@ -181,6 +216,11 @@ mod tests {
     fn confirmation_expires_and_is_consumed_once() {
         let db = Connection::open_in_memory().unwrap();
         crate::store::init(&db).unwrap();
+        db.execute(
+            "INSERT INTO agents(address,name,secret) VALUES('a','A','sender')",
+            [],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO agents(address,name,secret) VALUES('b','B','test')",
             [],

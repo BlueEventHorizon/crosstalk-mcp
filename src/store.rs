@@ -28,7 +28,8 @@ pub fn init(db: &Connection) -> Result<()> {
             agent TEXT NOT NULL REFERENCES agents, thread INTEGER NOT NULL REFERENCES threads,
             seen INTEGER NOT NULL, PRIMARY KEY(agent,thread));",
     )?;
-    crate::mailbox::init(db)
+    crate::mailbox::init(db)?;
+    crate::approval::init(db)
 }
 
 pub type Presence = Arc<Mutex<HashMap<String, usize>>>;
@@ -173,14 +174,23 @@ fn thread_list(db: &Connection, me: &str, before: Option<i64>) -> Result<Value> 
     Ok(json!({"threads":threads,"next_before":next}))
 }
 
+#[cfg(test)]
 pub fn execute(
     db: &mut Connection,
     session: &mut Session,
     name: &str,
     args: &Value,
 ) -> Result<Outcome> {
-    // 利用記録、削除済みの確認、操作本体を一つのトランザクションにまとめる。
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    execute_transaction(tx, session, name, args)
+}
+
+pub fn execute_transaction(
+    tx: rusqlite::Transaction<'_>,
+    session: &mut Session,
+    name: &str,
+    args: &Value,
+) -> Result<Outcome> {
     if let Some(me) = &session.address
         && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM active_agents WHERE address=?)",
@@ -199,7 +209,10 @@ pub fn execute(
         _ => None,
     };
     if let Some(address) = binding.or(session.address.as_deref())
-        && !matches!(name, "whoami" | "list_agents" | "check_name")
+        && !matches!(
+            name,
+            "whoami" | "list_agents" | "check_name" | "list_approvals"
+        )
         && !matches!(result, Outcome::Pending)
     {
         tx.execute("UPDATE mailbox_state SET last_used=unixepoch(),revision=lower(hex(randomblob(16))) WHERE address=?",[address])?;
@@ -306,6 +319,12 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
     };
     if name == "list_threads" {
         return Ok(Ready(thread_list(db, me, args["before"].as_i64())?));
+    }
+    if name == "list_approvals" {
+        return Ok(Ready(crate::approval::list(db, me)?));
+    }
+    if name == "revoke_approval" {
+        return Ok(Ready(crate::approval::revoke(db, me, text("address")?)?));
     }
     if name == "create_thread" {
         let to = text("to")?;

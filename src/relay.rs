@@ -199,6 +199,7 @@ impl Relay {
                     name,
                     "whoami"
                         | "list_agents"
+                        | "list_approvals"
                         | "list_threads"
                         | "check_name"
                         | "read_thread"

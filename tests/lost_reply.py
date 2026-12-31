@@ -83,6 +83,7 @@ def run(home, stack):
     conn = stack.enter_context(closing(sqlite3.connect(db)))
     with conn:
         conn.execute("INSERT INTO agents VALUES('b','other','placeholder')")
+        conn.execute("INSERT INTO approvals(a,b,expires) VALUES(?,?,unixepoch()+600)", sorted((me, 'b')))
         thread = conn.execute("INSERT INTO threads(a,b,subject) VALUES(?,'b','test')",
                               [me]).lastrowid
     result = tool('send_message', dict(thread=thread, body='only once'), 3)
