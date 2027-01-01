@@ -13,7 +13,6 @@ use rmcp::{
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub struct Draft {
@@ -21,7 +20,6 @@ pub struct Draft {
     args: Value,
     recipient: String,
     generation: i64,
-    created: Instant,
 }
 
 // 返信の宛先・件名はクライアントの申告を使わず、参加中のスレッドから取得する。
@@ -67,8 +65,7 @@ impl Session {
             );
             let draft = self.pending.take().unwrap();
             ensure!(
-                draft.created.elapsed() < TTL
-                    && draft.args == *args
+                draft.args == *args
                     && draft.recipient == destination(db, me, args)?.0
                     && draft.generation == approval::state(db, me, &draft.recipient)?.1,
                 "送信内容を再確認してください"
@@ -131,7 +128,6 @@ impl Session {
             args: args.clone(),
             recipient: to,
             generation,
-            created: Instant::now(),
         });
         Ok(Some(
             InputRequiredResult::new(Some(requests), Some(token)).into(),
@@ -139,7 +135,6 @@ impl Session {
     }
 }
 
-const TTL: Duration = Duration::from_secs(300);
 pub const META: &str = "crosstalk/address-review-v1";
 
 // 常駐サーバーとの HTTP 接続は登録状態を保つため initialize を使う。
@@ -200,8 +195,7 @@ impl Server {
         else {
             anyhow::bail!("確認フォームがありません")
         };
-        let answer =
-            tokio::time::timeout(TTL, ctx.peer.create_elicitation(elicit.params)).await??;
+        let answer = ctx.peer.create_elicitation(elicit.params).await?;
         req.request_state = form.request_state;
         req.input_responses = Some([("review".into(), serde_json::to_value(answer)?)].into());
         self.run(req, ctx).await
@@ -213,7 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirmation_expires_and_is_consumed_once() {
+    fn only_latest_confirmation_can_be_consumed_once() {
         let db = Connection::open_in_memory().unwrap();
         crate::store::init(&db).unwrap();
         db.execute(
@@ -229,27 +223,24 @@ mod tests {
         let mut sender = Session::default();
         sender.address = Some("a".into());
         let args = json!({"to":"b","subject":"設計","body":"確認依頼"});
-        for expired in [true, false] {
-            sender.review(&db, &args, None, None).unwrap();
-            let pending = sender.pending.as_mut().unwrap();
-            if expired {
-                pending.created -= TTL;
-            }
-            let state = Some(pending.token.clone());
-            let answers: Option<InputResponses> = Some(
-                [(
-                    "review".into(),
-                    json!({"action":"accept","content":{"decision":"送信"}}),
-                )]
-                .into(),
-            );
-            let result = sender.review(&db, &args, state.clone(), answers.clone());
-            if expired {
-                assert!(result.is_err());
-            } else {
-                assert!(result.unwrap().is_none());
-            }
-            assert!(sender.review(&db, &args, state, answers).is_err());
-        }
+        sender.review(&db, &args, None, None).unwrap();
+        let old = Some(sender.pending.as_ref().unwrap().token.clone());
+        sender.review(&db, &args, None, None).unwrap();
+        let latest = Some(sender.pending.as_ref().unwrap().token.clone());
+        let answers: Option<InputResponses> = Some(
+            [(
+                "review".into(),
+                json!({"action":"accept","content":{"decision":"送信"}}),
+            )]
+            .into(),
+        );
+        assert!(sender.review(&db, &args, old, answers.clone()).is_err());
+        assert!(
+            sender
+                .review(&db, &args, latest.clone(), answers.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert!(sender.review(&db, &args, latest, answers).is_err());
     }
 }

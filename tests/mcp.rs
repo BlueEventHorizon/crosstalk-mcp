@@ -949,6 +949,48 @@ async fn shared_stdio_isolates_confirmations() {
 }
 
 #[tokio::test]
+#[ignore = "実時間で旧制限の5分を超えてから回答する"]
+async fn delayed_confirmation() {
+    std::fs::create_dir_all(".temp").unwrap();
+    let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let (mut hub, url) = server(&db).await;
+    let (mut child, sender) = stdio_client(&url).await;
+    let receiver = http(&url).await;
+    let to = call(&receiver, "register_agent", json!({"name":"Claude Code"})).await;
+    call(&sender, "register_agent", json!({"name":"Codex"})).await;
+    let req = CallToolRequestParams::new("create_thread").with_arguments(
+        json!({"to":to["address"],"subject":"設計","body":"依頼\n補足"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let token = preview_message(&sender, &req).await;
+    tokio::time::sleep(Duration::from_secs(305)).await;
+    assert_eq!(
+        call(&receiver, "check_inbox", json!({})).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        call(&receiver, "list_approvals", json!({})).await["approvals"],
+        json!([])
+    );
+    let sent = sender.call_tool(answer(req, token, "送信")).await.unwrap();
+    assert!(sent.structured_content.unwrap()["seq"].is_number());
+    assert_eq!(
+        call(&receiver, "check_inbox", json!({})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    sender.cancel().await.unwrap();
+    receiver.cancel().await.unwrap();
+    child.kill().await.unwrap();
+    hub.kill().await.unwrap();
+    std::fs::remove_file(db).unwrap();
+}
+
+#[tokio::test]
 async fn address_approval_lifecycle() {
     std::fs::create_dir_all(".temp").unwrap();
     let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
