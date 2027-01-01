@@ -20,23 +20,6 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn list(db: &Connection, me: &str) -> Result<Value> {
-    let mut stmt = db.prepare(
-        "SELECT a.name,a.address,p.expires FROM approvals p
-         JOIN active_agents a ON a.address=CASE WHEN p.a=?1 THEN p.b ELSE p.a END
-         WHERE ?1 IN (p.a,p.b) AND p.expires>unixepoch() ORDER BY p.expires,a.address",
-    )?;
-    let approvals = stmt
-        .query_map([me], |r| {
-            Ok(json!({
-                "name":r.get::<_,String>(0)?, "address":r.get::<_,String>(1)?,
-                "expires_at":r.get::<_,i64>(2)?
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"approvals":approvals}))
-}
-
 // 送信方向に依存しない一組を保存し、双方が同じ期限と世代を参照する。
 fn pair<'a>(me: &'a str, to: &'a str) -> (&'a str, &'a str) {
     (me.min(to), me.max(to))

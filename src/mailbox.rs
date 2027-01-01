@@ -126,8 +126,18 @@ mod tests {
         store::init(&db).unwrap();
         let mut a = Session::default();
         let mut b = Session::default();
-        let first = call(&mut db, &mut a, "register_agent", json!({"name":"A"}));
-        call(&mut db, &mut b, "register_agent", json!({"name":"B"}));
+        let first = call(
+            &mut db,
+            &mut a,
+            "open_mailbox",
+            json!({"mode":"register","name":"A"}),
+        );
+        call(
+            &mut db,
+            &mut b,
+            "open_mailbox",
+            json!({"mode":"register","name":"B"}),
+        );
         db.execute(
             "UPDATE mailbox_state SET last_used=unixepoch()-864001 WHERE address=?",
             [first["address"].as_str().unwrap()],
@@ -142,7 +152,7 @@ mod tests {
         call(
             &mut db,
             &mut b,
-            "create_thread",
+            "send_message",
             json!({"to":first["address"],"subject":"質問","body":"本文"}),
         );
         let incoming = list(&db).unwrap();
@@ -158,8 +168,8 @@ mod tests {
         call(
             &mut db,
             &mut Session::default(),
-            "resume_agent",
-            json!({"name":"legacy"}),
+            "open_mailbox",
+            json!({"mode":"resume","name":"legacy"}),
         );
         let current = list(&db).unwrap();
         assert!(current.iter().all(|r| r["inactive_days"] == 0));

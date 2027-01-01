@@ -101,8 +101,19 @@ fn directory(db: &Connection, session: &Session, args: &Value) -> Result<Value> 
         .keys()
         .cloned()
         .collect::<std::collections::HashSet<_>>();
-    let mut q = db.prepare("SELECT address,name FROM active_agents ORDER BY registration_order")?;
-    let mut rows = q.query([])?;
+    let approved = args["approved_only"] == true;
+    ensure!(
+        !approved || session.address.is_some(),
+        "通信許可の一覧には登録または復帰が必要です"
+    );
+    let mut q = db.prepare(
+        "SELECT a.address,a.name,p.expires FROM active_agents a
+         LEFT JOIN approvals p ON p.a=min(a.address,?1) AND p.b=max(a.address,?1)
+             AND p.expires>unixepoch()
+         WHERE (?2 IS NULL OR a.name=?2) AND (NOT ?3 OR p.expires IS NOT NULL)
+         ORDER BY CASE WHEN ?3 THEN p.expires END,a.registration_order",
+    )?;
+    let mut rows = q.query(params![session.address, args["name"].as_str(), approved])?;
     let mut agents = Vec::new();
     while let Some(row) = rows.next()? {
         let address: &str = row.get_ref(0)?.as_str()?;
@@ -126,10 +137,17 @@ fn directory(db: &Connection, session: &Session, args: &Value) -> Result<Value> 
         if let Some(me) = session.address.as_deref() {
             item["address"] = json!(address);
             item["is_self"] = json!(address == me);
+            if let Some(expires) = row.get::<_, Option<i64>>(2)? {
+                item["expires_at"] = json!(expires);
+            }
         }
         agents.push(item);
     }
-    Ok(json!({"agents":agents}))
+    let mut result = json!({"agents":agents});
+    if let Some(label) = args["name"].as_str() {
+        result["available"] = json!(available(db, label)?);
+    }
+    Ok(result)
 }
 
 pub enum Outcome {
@@ -203,16 +221,11 @@ pub fn execute_transaction(
     }
     let result = execute_inner(&tx, session, name, args)?;
     let binding = match &result {
-        Outcome::Ready(v) if matches!(name, "register_agent" | "resume_agent") => {
-            v["address"].as_str()
-        }
+        Outcome::Ready(v) if name == "open_mailbox" => v["address"].as_str(),
         _ => None,
     };
     if let Some(address) = binding.or(session.address.as_deref())
-        && !matches!(
-            name,
-            "whoami" | "list_agents" | "check_name" | "list_approvals"
-        )
+        && !matches!(name, "whoami" | "list_agents")
         && !matches!(result, Outcome::Pending)
     {
         tx.execute("UPDATE mailbox_state SET last_used=unixepoch(),revision=lower(hex(randomblob(16))) WHERE address=?",[address])?;
@@ -247,7 +260,9 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
         })?;
         return Ok(Ready(json!({"registered":true,"address":me,"name":label})));
     }
-    if matches!(name, "check_name" | "register_agent") {
+    if (name == "list_agents" && args.get("name").is_some())
+        || (name == "open_mailbox" && args["mode"] == "register")
+    {
         let label = text("name")?;
         ensure!(
             label.len() <= 128
@@ -256,23 +271,14 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
                 && !label.chars().any(char::is_control),
             "名前は前後の空白・パス区切り・制御文字を除く128バイト以内で指定してください"
         );
-        if name == "check_name" {
-            return Ok(Ready(json!({"available":available(db,label)?})));
-        }
     }
-    if name == "register_agent" || name == "resume_agent" {
+    if name == "open_mailbox" {
         ensure!(session.address.is_none(), "この接続は登録済みです");
-        let address = if name == "register_agent" {
-            let label = text("name")?;
-            let unique = args["unique"].as_bool().unwrap_or(false);
+        let label = text("name")?;
+        let address = if text("mode")? == "register" {
             let tx = db;
-            let reserved: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM reserved_names WHERE name=?)",
-                [label],
-                |r| r.get(0),
-            )?;
             ensure!(
-                !reserved && (!unique || available(tx, label)?),
+                available(tx, label)?,
                 "この名前は使用中です。別の候補を確認してください"
             );
             let address = Uuid::new_v4().to_string();
@@ -282,15 +288,16 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
                 "INSERT INTO agents VALUES(?,?,?)",
                 params![address, label, placeholder],
             )?;
-            if unique {
-                tx.execute(
-                    "INSERT INTO reserved_names(name,address) VALUES(?,?)",
-                    params![label, address],
-                )?;
-            }
+            tx.execute(
+                "INSERT INTO reserved_names(name,address) VALUES(?,?)",
+                params![label, address],
+            )?;
             address
         } else {
-            let label = text("name")?;
+            ensure!(
+                text("mode")? == "resume",
+                "登録または復帰を指定してください"
+            );
             let mut stmt = db.prepare("SELECT address FROM active_agents WHERE name=? LIMIT 2")?;
             let mut rows = stmt.query([label])?;
             let address: String = rows
@@ -315,18 +322,15 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
         return Ok(Ready(directory(db, session, args)?));
     }
     let Some(me) = session.address.as_deref() else {
-        bail!("先に register_agent または resume_agent を実行してください")
+        bail!("先に open_mailbox で登録または復帰してください")
     };
     if name == "list_threads" {
         return Ok(Ready(thread_list(db, me, args["before"].as_i64())?));
     }
-    if name == "list_approvals" {
-        return Ok(Ready(crate::approval::list(db, me)?));
-    }
     if name == "revoke_approval" {
         return Ok(Ready(crate::approval::revoke(db, me, text("address")?)?));
     }
-    if name == "create_thread" {
+    if name == "send_message" && args.get("to").is_some() {
         let to = text("to")?;
         ensure!(to != me, "自分自身を宛先にできません");
         let tx = db;
@@ -347,7 +351,8 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
     }
     let after = args["after"].as_i64().unwrap_or(0);
     ensure!(after >= 0, "after は非負整数です");
-    if matches!(name, "check_inbox" | "wait_for_inbox") {
+    let waiting = args.get("wait_seconds").is_some();
+    if name == "check_inbox" {
         let mut q = db.prepare(
             "SELECT m.seq,t.id,t.subject,m.sender,t.closed
             FROM messages m JOIN threads t ON t.id=m.thread
@@ -356,7 +361,7 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
             ORDER BY m.seq LIMIT 100",
         )?;
         let items=q.query_map(params![me,after],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"thread":r.get::<_,i64>(1)?,"subject":r.get::<_,String>(2)?,"sender":r.get::<_,String>(3)?,"closed":r.get::<_,bool>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        if name == "wait_for_inbox" && items.is_empty() {
+        if waiting && items.is_empty() {
             return Ok(Pending);
         }
         return Ok(Ready(json!({"items":items})));
@@ -395,8 +400,7 @@ fn execute_inner(db: &Connection, session: &Session, name: &str, args: &Value) -
                 ON CONFLICT(agent,thread) DO UPDATE SET seen=max(seen,excluded.seen)",params![me,id,seq])?==1,"発言番号が一致しません");
             Ready(json!({"ok":true}))
         }
-        "read_thread" | "wait_for_reply" => {
-            let waiting = name == "wait_for_reply";
+        "read_thread" => {
             let mut q=tx.prepare("SELECT seq,sender,body,sent FROM messages WHERE thread=? AND seq>? AND (?=0 OR sender<>?) ORDER BY seq LIMIT 50")?;
             let messages=q.query_map(params![id,after,waiting,me],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"body":r.get::<_,String>(2)?,"sent":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             if waiting && !closed && messages.is_empty() {
@@ -439,8 +443,8 @@ mod tests {
             execute(
                 &mut db,
                 &mut s,
-                "register_agent",
-                &json!({"name":"same","unique":true})
+                "open_mailbox",
+                &json!({"mode":"register","name":"same"})
             )
             .is_err()
         );
@@ -448,13 +452,21 @@ mod tests {
             execute(
                 &mut db,
                 &mut s,
-                "register_agent",
-                &json!({"name":"/private/repo"})
+                "open_mailbox",
+                &json!({"mode":"register","name":"/private/repo"})
             )
             .is_err()
         );
         assert!(s.address.is_none());
-        assert!(execute(&mut db, &mut s, "resume_agent", &json!({"name":"same"})).is_err());
+        assert!(
+            execute(
+                &mut db,
+                &mut s,
+                "open_mailbox",
+                &json!({"mode":"resume","name":"same"})
+            )
+            .is_err()
+        );
         assert!(s.address.is_none());
     }
 
@@ -465,7 +477,7 @@ mod tests {
             execute(
                 &mut db,
                 &mut a,
-                "create_thread",
+                "send_message",
                 &json!({"subject":i.to_string(),"body":"test","to":"b"}),
             )
             .unwrap();
@@ -515,7 +527,7 @@ mod tests {
             execute(
                 &mut db,
                 &mut observer,
-                "create_thread",
+                "send_message",
                 &json!({"to":"a","subject":"test","body":"test"})
             )
             .is_err()
@@ -558,16 +570,16 @@ mod tests {
         execute(
             &mut db,
             &mut newcomer,
-            "register_agent",
-            &json!({"name":"repo@claude#2","unique":true}),
+            "open_mailbox",
+            &json!({"mode":"register","name":"repo@claude#2"}),
         )
         .unwrap();
         let mut peer = Session::new(current.presence.clone());
         execute(
             &mut db,
             &mut peer,
-            "register_agent",
-            &json!({"name":"repo@claude:設計","unique":true}),
+            "open_mailbox",
+            &json!({"mode":"register","name":"repo@claude:設計"}),
         )
         .unwrap();
         drop(peer);
@@ -598,7 +610,7 @@ mod tests {
             execute(
                 &mut db,
                 &mut a,
-                "create_thread",
+                "send_message",
                 &json!({"to":"b","subject":"test","body":"hello"})
             )
             .is_err()
@@ -615,7 +627,7 @@ mod tests {
         execute(
             &mut db,
             &mut a,
-            "create_thread",
+            "send_message",
             &json!({"to":"b","subject":"test","body":"one"}),
         )
         .unwrap();
@@ -636,7 +648,13 @@ mod tests {
             .unwrap();
         }
         assert!(matches!(
-            execute(&mut db, &mut b, "wait_for_inbox", &json!({})).unwrap(),
+            execute(
+                &mut db,
+                &mut b,
+                "check_inbox",
+                &json!({"wait_seconds":3600})
+            )
+            .unwrap(),
             Outcome::Pending
         ));
     }

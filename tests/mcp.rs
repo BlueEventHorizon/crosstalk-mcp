@@ -99,7 +99,7 @@ async fn call(client: &Peer<RoleClient>, name: &'static str, args: Value) -> Val
     let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
     let r = match client.call_tool_once(req.clone()).await.unwrap() {
         CallToolResponse::InputRequired(form) => {
-            assert_eq!(name, "create_thread");
+            assert_eq!(name, "send_message");
             client
                 .call_tool(answer(req, form.request_state.unwrap(), "送信"))
                 .await
@@ -164,7 +164,29 @@ async fn scenario() {
     let (mut relay, a) = stdio_client(&url).await;
     let b = http(&url).await;
     let c = http(&url).await;
-    assert_eq!(a.list_all_tools().await.unwrap().len(), 16);
+    let mut names: Vec<_> = a
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "check_inbox",
+            "close_thread",
+            "list_agents",
+            "list_threads",
+            "mark_as_read",
+            "open_mailbox",
+            "read_thread",
+            "revoke_approval",
+            "send_message",
+            "whoami"
+        ]
+    );
     assert_eq!(
         call(&a, "whoami", json!({})).await,
         json!({"registered":false})
@@ -179,26 +201,42 @@ async fn scenario() {
     assert!(call(&a, "list_threads", json!({})).await["error"].is_string());
     let x = http(&url).await;
     let y = http(&url).await;
-    let candidate = json!({"name":"repo@codex#1","unique":true});
+    let candidate = json!({"mode":"register","name":"repo@codex#1"});
+    for args in [
+        json!({"mode":"resume","name":"repo@codex#1"}),
+        json!({"name":"repo@codex#1"}),
+        json!({"mode":"register","name":"repo@codex#1","address":"other"}),
+        json!({"mode":"auto","name":"repo@codex#1"}),
+    ] {
+        assert!(call(&x, "open_mailbox", args).await["error"].is_string());
+    }
+    assert_eq!(call(&x, "whoami", json!({})).await["registered"], false);
+    assert!(call(&x, "list_agents", json!({"approved_only":true})).await["error"].is_string());
     assert_eq!(
-        call(&x, "check_name", json!({"name":"repo@codex#1"})).await["available"],
+        call(&x, "list_agents", json!({"name":"repo@codex#1"})).await["available"],
         true
     );
     let (p, q) = tokio::join!(
-        call(&x, "register_agent", candidate.clone()),
-        call(&y, "register_agent", candidate)
+        call(&x, "open_mailbox", candidate.clone()),
+        call(&y, "open_mailbox", candidate)
     );
     assert_ne!(p["address"].is_string(), q["address"].is_string());
     let loser = if p["address"].is_string() { &y } else { &x };
     assert_eq!(call(loser, "whoami", json!({})).await["registered"], false);
     assert!(
-        call(loser, "register_agent", json!({"name":"repo@codex#1"})).await["error"].is_string()
+        call(
+            loser,
+            "open_mailbox",
+            json!({"mode":"register","name":"repo@codex#1"})
+        )
+        .await["error"]
+            .is_string()
     );
     assert!(
         call(
             loser,
-            "register_agent",
-            json!({"name":"repo@codex#2","unique":true})
+            "open_mailbox",
+            json!({"mode":"register","name":"repo@codex#2"})
         )
         .await["address"]
             .is_string()
@@ -228,10 +266,10 @@ async fn scenario() {
     })
     .await
     .expect("MCP セッション終了後もオンラインです");
-    let register = |client: &'static str| json!({"name":client});
-    let first = call(&a, "register_agent", register("Codex")).await;
-    let second = call(&b, "register_agent", register("Claude Code")).await;
-    let third = call(&c, "register_agent", register("Claude Code")).await;
+    let register = |client: &'static str| json!({"mode":"register","name":client});
+    let first = call(&a, "open_mailbox", register("Codex")).await;
+    let second = call(&b, "open_mailbox", register("Claude Code")).await;
+    let third = call(&c, "open_mailbox", register("Claude Code#2")).await;
     assert!(
         first.get("token").is_none()
             && second["address"].is_string()
@@ -240,6 +278,28 @@ async fn scenario() {
     assert_ne!(second["address"], third["address"]);
     let agents = call(&a, "list_agents", json!({})).await;
     assert_eq!(agents["agents"].as_array().unwrap().len(), 5);
+    let exact = call(&a, "list_agents", json!({"name":"Claude Code"})).await;
+    assert_eq!(exact["available"], false);
+    assert_eq!(exact["agents"].as_array().unwrap().len(), 1);
+    let filtered = call(
+        &a,
+        "list_agents",
+        json!({"name":"Claude Code","status":"offline"}),
+    )
+    .await;
+    assert_eq!(filtered, json!({"agents":[],"available":false}));
+    for args in [
+        json!({"body":"未指定"}),
+        json!({"to":second["address"],"body":"件名なし"}),
+        json!({"thread":1,"to":second["address"],"subject":"混在","body":"禁止"}),
+        json!({"thread":1,"subject":"混在","body":"禁止"}),
+    ] {
+        assert!(call(&a, "send_message", args).await["error"].is_string());
+    }
+    assert_eq!(
+        call(&a, "list_threads", json!({})).await["threads"],
+        json!([])
+    );
     let mine = call(
         &b,
         "list_agents",
@@ -255,7 +315,7 @@ async fn scenario() {
         json!([])
     );
     assert!(!agents.to_string().contains("token"));
-    let draft = CallToolRequestParams::new("create_thread").with_arguments(
+    let draft = CallToolRequestParams::new("send_message").with_arguments(
         json!({"to":second["address"],"subject":"設計","body":"依頼\n補足"})
             .as_object()
             .unwrap()
@@ -326,12 +386,12 @@ async fn scenario() {
         json!([])
     );
     let (inbox, created) = tokio::join!(
-        call(&b, "wait_for_inbox", json!({"timeout_ms":2000})),
+        call(&b, "check_inbox", json!({"wait_seconds":3600})),
         async {
             tokio::time::sleep(Duration::from_millis(60)).await;
             call(
                 &a,
-                "create_thread",
+                "send_message",
                 json!({"to":second["address"],"subject":"設計","body":"依頼"}),
             )
             .await
@@ -345,15 +405,18 @@ async fn scenario() {
             json!({"thread":t,"body":"偽装","sender":second["address"]}),
         ),
         (
-            "wait_for_reply",
-            json!({"thread":t,"after":0,"timeout_ms":30001}),
+            "read_thread",
+            json!({"thread":t,"after":0,"wait_seconds":86401}),
         ),
-        ("register_agent", json!({"name":"二重登録"})),
+        ("check_inbox", json!({"wait_seconds":0})),
+        ("check_inbox", json!({"wait_seconds":1.5})),
+        ("read_thread", json!({"thread":t,"wait_seconds":1})),
+        ("open_mailbox", json!({"mode":"register","name":"二重登録"})),
     ] {
         assert!(call(&a, name, args).await["error"].is_string());
     }
-    let params = CallToolRequestParams::new("wait_for_reply").with_arguments(
-        json!({"thread":t,"after":created["seq"]})
+    let params = CallToolRequestParams::new("read_thread").with_arguments(
+        json!({"thread":t,"after":created["seq"],"wait_seconds":3600})
             .as_object()
             .unwrap()
             .clone(),
@@ -366,6 +429,10 @@ async fn scenario() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
+    let me = tokio::time::timeout(Duration::from_secs(3), call(&a, "whoami", json!({})))
+        .await
+        .expect("返信待ちと同じ接続で登録状態を取得できる");
+    assert_eq!(me["address"], first["address"]);
     pending.cancel(None).await.unwrap();
     assert_eq!(call(&c, "check_inbox", json!({})).await["items"], json!([]));
     for name in ["read_thread", "send_message", "close_thread"] {
@@ -378,8 +445,8 @@ async fn scenario() {
     let (reply, sent) = tokio::join!(
         call(
             &a,
-            "wait_for_reply",
-            json!({"thread":t,"after":created["seq"],"timeout_ms":2000})
+            "read_thread",
+            json!({"thread":t,"after":created["seq"],"wait_seconds":3600})
         ),
         async {
             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -399,8 +466,8 @@ async fn scenario() {
     assert_eq!(
         call(
             &a,
-            "wait_for_reply",
-            json!({"thread":t,"after":sent["seq"],"timeout_ms":20})
+            "read_thread",
+            json!({"thread":t,"after":sent["seq"],"wait_seconds":1})
         )
         .await["timeout"],
         true
@@ -409,8 +476,8 @@ async fn scenario() {
     assert_eq!(
         call(
             &a,
-            "wait_for_reply",
-            json!({"thread":t,"after":extra["seq"]})
+            "read_thread",
+            json!({"thread":t,"after":extra["seq"],"wait_seconds":3600})
         )
         .await["messages"][0]["body"],
         "結果"
@@ -422,8 +489,8 @@ async fn scenario() {
     assert_eq!(
         call(
             &b,
-            "wait_for_reply",
-            json!({"thread":t,"after":result["seq"]})
+            "read_thread",
+            json!({"thread":t,"after":result["seq"],"wait_seconds":3600})
         )
         .await["closed"],
         true
@@ -433,7 +500,7 @@ async fn scenario() {
     );
     let other = call(
         &b,
-        "create_thread",
+        "send_message",
         json!({"to":first["address"],"subject":"別件","body":"別件"}),
     )
     .await;
@@ -453,8 +520,21 @@ async fn scenario() {
         call(&resumed, "list_agents", json!({"status":"online"})).await["agents"],
         json!([])
     );
-    assert!(call(&resumed, "resume_agent", json!({"token":"invalid"})).await["error"].is_string());
-    let restored = call(&resumed, "resume_agent", json!({"name":"Codex"})).await;
+    assert!(
+        call(
+            &resumed,
+            "open_mailbox",
+            json!({"mode":"resume","token":"invalid"})
+        )
+        .await["error"]
+            .is_string()
+    );
+    let restored = call(
+        &resumed,
+        "open_mailbox",
+        json!({"mode":"resume","name":"Codex"}),
+    )
+    .await;
     assert_eq!(restored["address"], first["address"]);
     assert_eq!(restored, json!({"address":first["address"]}));
     assert_eq!(
@@ -488,8 +568,8 @@ async fn manual_inbox_after_restart() {
         let receiver = http(&url).await;
         let mailbox = call(
             &receiver,
-            "register_agent",
-            json!({"name":"repo@claude#1","unique":true}),
+            "open_mailbox",
+            json!({"mode":"register","name":"repo@claude#1"}),
         )
         .await;
         assert_eq!(
@@ -503,13 +583,13 @@ async fn manual_inbox_after_restart() {
         let sender = http(&url).await;
         let from = call(
             &sender,
-            "register_agent",
-            json!({"name":"repo@codex#1","unique":true}),
+            "open_mailbox",
+            json!({"mode":"register","name":"repo@codex#1"}),
         )
         .await;
         let sent = call(
             &sender,
-            "create_thread",
+            "send_message",
             json!({"to":mailbox["address"],"subject":"確認","body":"切断中の依頼"}),
         )
         .await;
@@ -530,7 +610,12 @@ async fn manual_inbox_after_restart() {
             call(&receiver, "whoami", json!({})).await["registered"],
             false
         );
-        let restored = call(&receiver, "resume_agent", json!({"name":"repo@claude#1"})).await;
+        let restored = call(
+            &receiver,
+            "open_mailbox",
+            json!({"mode":"resume","name":"repo@claude#1"}),
+        )
+        .await;
         assert_eq!(restored["address"], mailbox["address"]);
         assert_eq!(
             call(&receiver, "whoami", json!({})).await["name"],
@@ -548,7 +633,12 @@ async fn manual_inbox_after_restart() {
             active["agents"],
             json!([{"name":"repo@claude#1","status":"online"}])
         );
-        let resumed = call(&another, "resume_agent", json!({"name":"repo@claude#1"})).await;
+        let resumed = call(
+            &another,
+            "open_mailbox",
+            json!({"mode":"resume","name":"repo@claude#1"}),
+        )
+        .await;
         assert_eq!(resumed["address"], mailbox["address"]);
         let unread = call(&receiver, "check_inbox", json!({})).await;
         assert_eq!(unread["items"].as_array().unwrap().len(), 1);
@@ -605,11 +695,16 @@ async fn mailbox_cleanup() {
     let (mut hub, url) = server(&db).await;
     let a = http(&url).await;
     let b = http(&url).await;
-    let name = json!({"name":"repo@claude#1","unique":true});
-    let owner = call(&a, "register_agent", name.clone()).await;
-    call(&b, "register_agent", json!({"name":"repo@codex#1"})).await;
+    let name = json!({"mode":"register","name":"repo@claude#1"});
+    let owner = call(&a, "open_mailbox", name.clone()).await;
+    call(
+        &b,
+        "open_mailbox",
+        json!({"mode":"register","name":"repo@codex#1"}),
+    )
+    .await;
     let request = json!({"to":owner["address"],"subject":"確認","body":"元の会話"});
-    let sent = call(&b, "create_thread", request.clone()).await;
+    let sent = call(&b, "send_message", request.clone()).await;
     let thread = json!({"thread":sent["thread"]});
     let result = Command::new(BIN)
         .args(["mailbox", "list"])
@@ -642,8 +737,16 @@ async fn mailbox_cleanup() {
     assert!(!remove(true).output().await.unwrap().status.success());
     assert!(call(&a, "read_thread", thread.clone()).await["error"].is_string());
     assert_eq!(call(&a, "whoami", json!({})).await["registered"], false);
-    assert!(call(&a, "resume_agent", json!({"name":"repo@claude#1"})).await["error"].is_string());
-    assert!(call(&b, "create_thread", request).await["error"].is_string());
+    assert!(
+        call(
+            &a,
+            "open_mailbox",
+            json!({"mode":"resume","name":"repo@claude#1"})
+        )
+        .await["error"]
+            .is_string()
+    );
+    assert!(call(&b, "send_message", request).await["error"].is_string());
     assert!(
         call(
             &b,
@@ -657,7 +760,7 @@ async fn mailbox_cleanup() {
         call(&b, "list_agents", json!({"agent":"claude"})).await["agents"],
         json!([])
     );
-    let new_owner = call(&a, "register_agent", name).await;
+    let new_owner = call(&a, "open_mailbox", name).await;
     assert!(new_owner["address"].is_string());
     assert_ne!(new_owner["address"], owner["address"]);
     assert!(call(&a, "read_thread", thread.clone()).await["error"].is_string());
@@ -672,8 +775,8 @@ async fn mailbox_cleanup() {
     assert!(
         call(
             &session,
-            "resume_agent",
-            json!({"name":"repo@claude#1","address":owner["address"]})
+            "open_mailbox",
+            json!({"mode":"resume","name":"repo@claude#1","address":owner["address"]})
         )
         .await["error"]
             .is_string()
@@ -744,13 +847,18 @@ async fn concurrent_stdio_startup() {
     );
     let registered = call(
         &left,
-        "register_agent",
-        json!({"name":"test@codex#1","unique":true}),
+        "open_mailbox",
+        json!({"mode":"register","name":"test@codex#1"}),
     )
     .await;
     assert!(registered["address"].is_string());
     assert_eq!(
-        call(&right, "resume_agent", json!({"name":"test@codex#1"})).await,
+        call(
+            &right,
+            "open_mailbox",
+            json!({"mode":"resume","name":"test@codex#1"})
+        )
+        .await,
         registered
     );
     let mut c = relay();
@@ -760,8 +868,8 @@ async fn concurrent_stdio_startup() {
         .unwrap();
     let old = call(
         &stale,
-        "register_agent",
-        json!({"name":"old@claude#1","unique":true}),
+        "open_mailbox",
+        json!({"mode":"register","name":"old@claude#1"}),
     )
     .await;
     assert!(old["address"].is_string());
@@ -792,8 +900,8 @@ async fn concurrent_stdio_startup() {
         .unwrap();
     let new = call(
         &replacement,
-        "register_agent",
-        json!({"name":"old@claude#1","unique":true}),
+        "open_mailbox",
+        json!({"mode":"register","name":"old@claude#1"}),
     )
     .await;
     assert!(new["address"].is_string() && new["address"] != old["address"]);
@@ -873,13 +981,18 @@ async fn shared_stdio_isolates_confirmations() {
     let db = Path::new(".temp").join(format!("{}.sqlite", uuid::Uuid::new_v4()));
     let (mut hub, url) = server(&db).await;
     let observer = http(&url).await;
-    let recipient = call(&observer, "register_agent", json!({"name":"Claude Code"})).await;
+    let recipient = call(
+        &observer,
+        "open_mailbox",
+        json!({"mode":"register","name":"Claude Code"}),
+    )
+    .await;
     let (mut child, shared) = stdio_client(&url).await;
     let register = |id: &str| {
         scoped(
             json!(id),
-            "register_agent",
-            json!({"name":id,"unique":true}),
+            "open_mailbox",
+            json!({"mode":"register","name":id}),
         )
     };
     let (a, b) = tokio::join!(
@@ -908,7 +1021,7 @@ async fn shared_stdio_isolates_confirmations() {
     let draft = |id: &str| {
         scoped(
             json!(id),
-            "create_thread",
+            "send_message",
             json!({"to":recipient["address"],"subject":"設計","body":"依頼\n補足"}),
         )
     };
@@ -956,9 +1069,19 @@ async fn delayed_confirmation() {
     let (mut hub, url) = server(&db).await;
     let (mut child, sender) = stdio_client(&url).await;
     let receiver = http(&url).await;
-    let to = call(&receiver, "register_agent", json!({"name":"Claude Code"})).await;
-    call(&sender, "register_agent", json!({"name":"Codex"})).await;
-    let req = CallToolRequestParams::new("create_thread").with_arguments(
+    let to = call(
+        &receiver,
+        "open_mailbox",
+        json!({"mode":"register","name":"Claude Code"}),
+    )
+    .await;
+    call(
+        &sender,
+        "open_mailbox",
+        json!({"mode":"register","name":"Codex"}),
+    )
+    .await;
+    let req = CallToolRequestParams::new("send_message").with_arguments(
         json!({"to":to["address"],"subject":"設計","body":"依頼\n補足"})
             .as_object()
             .unwrap()
@@ -971,7 +1094,7 @@ async fn delayed_confirmation() {
         json!([])
     );
     assert_eq!(
-        call(&receiver, "list_approvals", json!({})).await["approvals"],
+        call(&receiver, "list_agents", json!({"approved_only":true})).await["agents"],
         json!([])
     );
     let sent = sender.call_tool(answer(req, token, "送信")).await.unwrap();
@@ -997,11 +1120,16 @@ async fn address_approval_lifecycle() {
     let (mut hub, url) = server(&db).await;
     let (mut child, a) = stdio_client(&url).await;
     let b = http(&url).await;
-    let sender = call(&a, "register_agent", json!({"name":"A"})).await;
-    let recipient = call(&b, "register_agent", json!({"name":"Claude Code"})).await;
+    let sender = call(&a, "open_mailbox", json!({"mode":"register","name":"A"})).await;
+    let recipient = call(
+        &b,
+        "open_mailbox",
+        json!({"mode":"register","name":"Claude Code"}),
+    )
+    .await;
     let to = &recipient["address"];
     let new_thread = json!({"to":to,"subject":"設計","body":"依頼\n補足"});
-    let created = call(&a, "create_thread", new_thread.clone()).await;
+    let created = call(&a, "send_message", new_thread.clone()).await;
     let first = created["thread"].as_i64().unwrap();
     let admin = rusqlite::Connection::open(&db).unwrap();
     let expire = |seconds: i64| {
@@ -1010,18 +1138,18 @@ async fn address_approval_lifecycle() {
             .unwrap();
     };
     expire(60);
-    let listed = call(&a, "list_approvals", json!({})).await;
-    assert_eq!(listed["approvals"][0]["address"], *to);
-    let reverse = call(&b, "list_approvals", json!({})).await;
-    assert_eq!(reverse["approvals"][0]["address"], sender["address"]);
+    let listed = call(&a, "list_agents", json!({"approved_only":true})).await;
+    assert_eq!(listed["agents"][0]["address"], *to);
+    let reverse = call(&b, "list_agents", json!({"approved_only":true})).await;
+    assert_eq!(reverse["agents"][0]["address"], sender["address"]);
     assert_eq!(
-        reverse["approvals"][0]["expires_at"],
-        listed["approvals"][0]["expires_at"]
+        reverse["agents"][0]["expires_at"],
+        listed["agents"][0]["expires_at"]
     );
     for (tool, args, field) in [
         ("send_message", json!({"thread":first,"body":"回答"}), "seq"),
         (
-            "create_thread",
+            "send_message",
             json!({"to":sender["address"],"subject":"別件","body":"質問"}),
             "thread",
         ),
@@ -1033,33 +1161,33 @@ async fn address_approval_lifecycle() {
             panic!("逆方向の送信で再確認された");
         };
         assert!(sent.structured_content.unwrap()[field].is_number());
-        let left = call(&a, "list_approvals", json!({})).await;
-        let right = call(&b, "list_approvals", json!({})).await;
+        let left = call(&a, "list_agents", json!({"approved_only":true})).await;
+        let right = call(&b, "list_agents", json!({"approved_only":true})).await;
         assert_eq!(
-            left["approvals"][0]["expires_at"],
-            right["approvals"][0]["expires_at"]
+            left["agents"][0]["expires_at"],
+            right["agents"][0]["expires_at"]
         );
         assert!(
-            left["approvals"][0]["expires_at"].as_i64().unwrap()
-                >= listed["approvals"][0]["expires_at"].as_i64().unwrap() + 86340
+            left["agents"][0]["expires_at"].as_i64().unwrap()
+                >= listed["agents"][0]["expires_at"].as_i64().unwrap() + 86340
         );
     }
     expire(60);
-    let req = CallToolRequestParams::new("create_thread")
+    let req = CallToolRequestParams::new("send_message")
         .with_arguments(new_thread.as_object().unwrap().clone());
     let CallToolResponse::Complete(sent) = a.call_tool_once(req.clone()).await.unwrap() else {
         panic!("別スレッドで再確認された")
     };
     let second = sent.structured_content.unwrap()["thread"].as_i64().unwrap();
     assert_ne!(first, second);
-    let renewed = call(&a, "list_approvals", json!({})).await;
+    let renewed = call(&a, "list_agents", json!({"approved_only":true})).await;
     assert!(
-        renewed["approvals"][0]["expires_at"].as_i64().unwrap()
-            >= listed["approvals"][0]["expires_at"].as_i64().unwrap() + 86340
+        renewed["agents"][0]["expires_at"].as_i64().unwrap()
+            >= listed["agents"][0]["expires_at"].as_i64().unwrap() + 86340
     );
     expire(0);
     assert_eq!(
-        call(&a, "list_approvals", json!({})).await["approvals"],
+        call(&a, "list_agents", json!({"approved_only":true})).await["agents"],
         json!([])
     );
     let reply = CallToolRequestParams::new("send_message").with_arguments(
@@ -1075,7 +1203,7 @@ async fn address_approval_lifecycle() {
         .unwrap();
     assert_eq!(cancelled.structured_content.unwrap()["sent"], false);
     assert_eq!(
-        call(&a, "list_approvals", json!({})).await["approvals"],
+        call(&a, "list_agents", json!({"approved_only":true})).await["agents"],
         json!([])
     );
     let pending = preview_for(&a, &reply, to).await;
@@ -1083,20 +1211,20 @@ async fn address_approval_lifecycle() {
     assert_eq!(
         call(
             &other,
-            "resume_agent",
-            json!({"name":"A","address":sender["address"]})
+            "open_mailbox",
+            json!({"mode":"resume","name":"A","address":sender["address"]})
         )
         .await["address"],
         sender["address"]
     );
-    call(&other, "create_thread", new_thread).await;
+    call(&other, "send_message", new_thread).await;
     assert_eq!(
         call(&b, "revoke_approval", json!({"address":sender["address"]})).await["revoked"],
         true
     );
     for client in [&a, &b] {
         assert_eq!(
-            call(client, "list_approvals", json!({})).await["approvals"],
+            call(client, "list_agents", json!({"approved_only":true})).await["agents"],
             json!([])
         );
     }
@@ -1138,7 +1266,7 @@ async fn address_approval_lifecycle() {
         Some(true)
     );
     assert_eq!(
-        call(&a, "list_approvals", json!({})).await["approvals"],
+        call(&a, "list_agents", json!({"approved_only":true})).await["agents"],
         json!([])
     );
     admin.execute_batch("DROP TRIGGER fail_message").unwrap();
@@ -1151,12 +1279,24 @@ async fn address_approval_lifecycle() {
             .unwrap()["thread"]
             .is_number()
     );
-    admin
-        .execute(
-            "UPDATE mailbox_state SET deleted=1 WHERE address=?",
+    let revision: String = admin
+        .query_row(
+            "SELECT revision FROM mailbox_state WHERE address=?",
             [to.as_str().unwrap()],
+            |row| row.get(0),
         )
         .unwrap();
+    assert!(
+        Command::new(BIN)
+            .args(["mailbox", "delete"])
+            .arg(&db)
+            .args(["--confirm", &revision])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
     assert_eq!(
         admin
             .query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0))
@@ -1166,12 +1306,13 @@ async fn address_approval_lifecycle() {
     let replacement = http(&url).await;
     let new_recipient = call(
         &replacement,
-        "register_agent",
-        json!({"name":"Claude Code"}),
+        "open_mailbox",
+        json!({"mode":"register","name":"Claude Code"}),
     )
     .await;
+    assert!(new_recipient["address"].is_string());
     assert_ne!(new_recipient["address"], *to);
-    let retry = CallToolRequestParams::new("create_thread").with_arguments(
+    let retry = CallToolRequestParams::new("send_message").with_arguments(
         json!({"to":new_recipient["address"],"subject":"設計","body":"依頼\n補足"})
             .as_object()
             .unwrap()

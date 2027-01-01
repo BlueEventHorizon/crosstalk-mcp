@@ -118,8 +118,8 @@ impl Relay {
             .serve(StreamableHttpClientTransport::with_client(client, config))
             .await?;
             if let Some((name, address)) = &state.mailbox {
-                let req = CallToolRequestParams::new("resume_agent").with_arguments(
-                    json!({"name":name,"address":address})
+                let req = CallToolRequestParams::new("open_mailbox").with_arguments(
+                    json!({"mode":"resume","name":name,"address":address})
                         .as_object()
                         .unwrap()
                         .clone(),
@@ -150,7 +150,7 @@ impl Relay {
         let session = self.sessions.lock().await.select(thread_id)?;
         let mut state = session.lock().await;
         let name = req.name.as_ref();
-        let binding = matches!(name, "register_agent" | "resume_agent");
+        let binding = name == "open_mailbox";
         let link = self.ensure_link(&mut state).await?;
         let peer = link.service.peer().clone();
         // 返信待ちの間も別の呼び出しが再接続できるようにする。
@@ -197,14 +197,12 @@ impl Relay {
                 )?;
                 if matches!(
                     name,
-                    "whoami"
-                        | "list_agents"
-                        | "list_approvals"
-                        | "list_threads"
-                        | "check_name"
-                        | "read_thread"
-                        | "check_inbox"
-                ) {
+                    "whoami" | "list_agents" | "list_threads" | "read_thread" | "check_inbox"
+                ) && !req
+                    .arguments
+                    .as_ref()
+                    .is_some_and(|args| args.contains_key("wait_seconds"))
+                {
                     return confirm::relay(link.service.peer(), req).await;
                 }
                 bail!(

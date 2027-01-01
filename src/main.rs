@@ -56,10 +56,11 @@ fn spec(name: &'static str, description: &'static str, fields: &'static str) -> 
         let schema = match key {
             "thread" | "seq" => json!({"type":"integer","minimum":1}),
             "before" => json!({"type":"integer","minimum":1}),
-            "unique" => json!({"type":"boolean"}),
+            "approved_only" => json!({"type":"boolean"}),
+            "mode" => json!({"type":"string","enum":["register","resume"]}),
             "status" => json!({"type":"string","enum":["online","offline"]}),
             "after" => json!({"type":"integer","minimum":0}),
-            "timeout_ms" => json!({"type":"integer","minimum":1,"maximum":30000}),
+            "wait_seconds" => json!({"type":"integer","minimum":1,"maximum":MAX_WAIT_SECONDS}),
             _ => json!({"type":"string","minLength":1}),
         };
         properties.insert(key.to_string(), schema);
@@ -70,80 +71,51 @@ fn spec(name: &'static str, description: &'static str, fields: &'static str) -> 
         fields,
     }
 }
+const MAX_WAIT_SECONDS: u64 = 86_400;
 static TOOLS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     vec![
         spec("whoami", "現在の接続の登録状態と自分の宛名を確認する。", ""),
         spec(
-            "check_name",
-            "候補名の空き状況を確認する。予約はしない。",
-            "name",
-        ),
-        spec(
-            "register_agent",
-            "承認を得た名前を unique=true で予約して登録する。",
-            "name unique?",
-        ),
-        spec(
-            "resume_agent",
-            "認証済みの接続で以前の宛名に完全一致で復帰する。同名が複数あれば保留する。",
-            "name address?",
+            "open_mailbox",
+            "mode=register はユーザー承認済みの宛名を新規予約。resume は既存の宛名に復帰。以前の address が分かれば復帰時に併記する。",
+            "mode name address?",
         ),
         spec(
             "list_agents",
-            "登録名を検索する。query は部分一致、project・agent・role は構成要素の完全一致。status は MCP セッションの有無。複数条件はすべて満たすものを返す。",
-            "query? project? agent? role? status?",
+            "宛名を検索する。query は部分一致、project・agent・role は構成要素、name は完全一致で空き状況 available も返す。approved_only=true で通信許可のある相手だけを表示。",
+            "query? project? agent? role? status? name? approved_only?",
         ),
         spec(
             "list_threads",
-            "既読・終了済みを含む参加履歴を作成順の新しい方から50件取得する。続きは next_before を before に渡す。",
+            "既読・終了済みを含む参加履歴を新しい順に50件取得する。続きは next_before を before に渡す。",
             "before?",
         ),
         spec(
-            "list_approvals",
-            "自分の有効な通信許可を宛名・address・失効日時（Unix秒）付きで一覧する。",
-            "",
-        ),
-        spec(
-            "revoke_approval",
-            "ユーザーの指示で指定した相手との通信許可を取り消す。address は相手の UUID。",
-            "address",
-        ),
-        spec(
-            "create_thread",
-            "宛先・件名・本文の全文を事前表示して新規スレッドを作る。通信許可がなければ確認する。",
-            "to subject body",
-        ),
-        spec(
             "send_message",
-            "宛先・件名・本文の全文を事前表示して返信する。通信許可がなければ確認する。",
-            "thread body",
-        ),
-        spec(
-            "read_thread",
-            "after より後の履歴を発言番号順に最大50件読む。",
-            "thread after?",
+            "宛先・件名・本文の全文を事前表示する。新規は to と subject、返信は thread のみで宛先を指定。どちらも body が必須。通信許可がなければ確認する。",
+            "to? subject? thread? body",
         ),
         spec(
             "check_inbox",
-            "未読の受信一覧を最大100件取得する。",
-            "after?",
+            "未読を最大100件取得する。通常は即時、wait_seconds 指定時だけ新着を待つ。",
+            "after? wait_seconds?",
+        ),
+        spec(
+            "read_thread",
+            "通常は after より後の履歴を発言番号順に最大50件取得する。wait_seconds 指定時は after 必須で、相手の返信または終了を待つ。",
+            "thread after? wait_seconds?",
         ),
         spec(
             "mark_as_read",
             "指定したスレッドの seq までを既読にする。",
             "thread seq",
         ),
-        spec(
-            "wait_for_reply",
-            "after より後の相手の返信または終了を待つ。既定は10秒。",
-            "thread after timeout_ms?",
-        ),
-        spec(
-            "wait_for_inbox",
-            "未読の受信を待つ。既定は10秒。",
-            "after? timeout_ms?",
-        ),
         spec("close_thread", "参加中のスレッドを終了する。", "thread"),
+        spec(
+            "revoke_approval",
+            "ユーザーの指示で指定した相手との通信許可を取り消す。address は相手の UUID。",
+            "address",
+        ),
     ]
 });
 
@@ -168,14 +140,34 @@ fn validate(name: &str, args: &Value) -> Result<()> {
         let ok = match key {
             "after" => v.as_i64().is_some_and(|n| n >= 0),
             "seq" | "thread" | "before" => v.as_i64().is_some_and(|n| n > 0),
-            "unique" => v.is_boolean(),
+            "approved_only" => v.is_boolean(),
+            "mode" => matches!(v.as_str(), Some("register" | "resume")),
             "status" => matches!(v.as_str(), Some("online" | "offline")),
-            "timeout_ms" => v.as_i64().is_some_and(|n| (1..=30000).contains(&n)),
+            "wait_seconds" => v
+                .as_u64()
+                .is_some_and(|n| (1..=MAX_WAIT_SECONDS).contains(&n)),
             _ => v
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536),
         };
         ensure!(ok, "引数が不正です: {key}");
+    }
+    match name {
+        "open_mailbox" if args["mode"] == "register" => ensure!(
+            args.get("address").is_none(),
+            "新規登録に address は指定できません"
+        ),
+        "send_message" => ensure!(
+            matches!(
+                (args.get("to"), args.get("subject"), args.get("thread")),
+                (Some(_), Some(_), None) | (None, None, Some(_))
+            ),
+            "新規は to と subject、返信は thread のみを指定してください"
+        ),
+        "read_thread" if args.get("wait_seconds").is_some() => {
+            ensure!(args.get("after").is_some(), "返信待ちには after が必要です")
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -193,7 +185,7 @@ impl Server {
         let args = Value::Object(req.arguments.unwrap_or_default());
         validate(&req.name, &args)?;
         let deadline =
-            Instant::now() + Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(10000));
+            Instant::now() + Duration::from_secs(args["wait_seconds"].as_u64().unwrap_or(0));
         // 購読後に保存済みの発言を確認し、確認と待機の隙間での通知漏れを防ぐ。
         let mut changes = hub.changes.subscribe();
         loop {
@@ -210,7 +202,7 @@ impl Server {
                     .map_err(|_| anyhow::anyhow!("接続を利用できません"))?;
                 // 確認の要否と発言保存の間に、別接続からの取り消しを割り込ませない。
                 let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if matches!(name.as_ref(), "create_thread" | "send_message")
+                if name == "send_message"
                     && let Some(response) = me.review(&tx, &input, state, responses)?
                 {
                     return Ok(Some(response));

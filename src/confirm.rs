@@ -143,7 +143,7 @@ pub async fn relay(
     peer: &Peer<RoleClient>,
     req: CallToolRequestParams,
 ) -> Result<CallToolResponse> {
-    if matches!(req.name.as_ref(), "create_thread" | "send_message") {
+    if req.name == "send_message" {
         ensure!(
             peer.peer_info()
                 .as_ref()
@@ -165,7 +165,7 @@ impl Server {
         mut req: CallToolRequestParams,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse> {
-        if !matches!(req.name.as_ref(), "create_thread" | "send_message") {
+        if req.name != "send_message" {
             return self.run(req, ctx).await;
         }
         let response = self.run(req.clone(), ctx).await?;

@@ -1,4 +1,5 @@
 """実際の CLI とローカル模擬応答による通信試験。実モデルや既存の設定は使わない。"""
+import argparse
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,7 @@ from queue import Queue
 import subprocess as sp
 import tempfile
 from threading import Thread
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'target/release/crosstalk-mcp'
@@ -29,7 +31,7 @@ def start(stack, env, cwd, *args):
     return proc
 
 
-def codex(stack, env, cwd):
+def codex(stack, env, cwd, delay=0):
     proc = start(stack, env, cwd, 'codex', 'app-server')
     replies = Queue()
 
@@ -45,8 +47,8 @@ def codex(stack, env, cwd):
     def rpc(method, params):
         ident = next(ids)
         print(json.dumps(dict(id=ident, method=method, params=params)), file=proc.stdin, flush=True)
-        reply = replies.get(timeout=25)
-        if params.get('tool') == 'create_thread' and params['arguments']['subject'] == 'local-test':
+        reply = replies.get(timeout=25 + delay if params.get('tool') == 'read_thread' else 25)
+        if params.get('tool') == 'send_message' and params['arguments'].get('subject') == 'local-test':
             assert reply.get('method') == 'mcpServer/elicitation/request', list(reply)
             form = reply['params']
             assert form['serverName'] == 'crosstalk'
@@ -68,7 +70,8 @@ def codex(stack, env, cwd):
     def conversation():
         tid = rpc('thread/start', dict(ephemeral=True, cwd=str(cwd)))['thread']['id']
         status = rpc('mcpServerStatus/list', dict(serverName='crosstalk', threadId=tid))
-        assert 'whoami' in status['data'][0]['tools']
+        tools = status['data'][0]['tools']
+        assert len(tools) == 10 and 'open_mailbox' in tools and 'send_message' in tools
 
         def call(tool, *, expect_error=False, **args):
             reply = rpc('mcpServer/tool/call', dict(server='crosstalk', threadId=tid,
@@ -163,7 +166,7 @@ def claude(env, cwd, config, steps, before_step=None):
             mock.shutdown()
 
 
-def run(home, stack):
+def run(home, stack, delay=0):
     cwd = home / 'project'
     cwd.mkdir()
     codex_home = home / '.codex'
@@ -181,28 +184,29 @@ def run(home, stack):
     args = ['stdio', url.split(':')[-1].split('/')[0], str(db)]
     config = json.dumps({'mcpServers': {'crosstalk': dict(command=str(BIN), args=args)}})
     (codex_home / 'config.toml').write_text(
-        f'[mcp_servers.crosstalk]\ncommand = {json.dumps(str(BIN))}\nargs = {json.dumps(args)}\n')
-    conversation = codex(stack, env, cwd)
+        f'[mcp_servers.crosstalk]\ncommand = {json.dumps(str(BIN))}\nargs = {json.dumps(args)}\n'
+        + ('tool_timeout_sec = 3700\n' if delay else ''))
+    conversation = codex(stack, env, cwd, delay)
     call = conversation()
     assert not call('whoami')['registered']
-    sender = call('register_agent', name='project@codex#1', unique=True)['address']
+    sender = call('open_mailbox', mode='register', name='project@codex#1')['address']
     # 同じ App Server・同じ作業場所で新しい会話を開始する。
     second = conversation()
     assert second('whoami') == {'registered': False}, '先の会話の登録が引き継がれています'
-    second_address = second('register_agent', name='project@codex#2', unique=True)['address']
+    second_address = second('open_mailbox', mode='register', name='project@codex#2')['address']
     assert second_address != sender
     assert call('whoami')['address'] == sender
     reviewer = 'project@claude#1'
     observer = 'project@claude#2'
     for name in (reviewer, observer):
-        replies = claude(env, cwd, config, [('register_agent', dict(name=name, unique=True))])
+        replies = claude(env, cwd, config, [('open_mailbox', dict(mode='register', name=name))])
         assert 'address' in replies[0]
     agents = call('list_agents', project='project', agent='claude')['agents']
     assert len(agents) == 2
     target = next(a['address'] for a in agents if a['name'] == reviewer)
-    sent = call('create_thread', to=target, subject='local-test', body='review-request')
-    assert [a['address'] for a in call('list_approvals')['approvals']] == [target]
-    assert second('list_approvals')['approvals'] == []
+    sent = call('send_message', to=target, subject='local-test', body='review-request')
+    assert [a['address'] for a in call('list_agents', approved_only=True)['agents']] == [target]
+    assert second('list_agents', approved_only=True)['agents'] == []
     thread = sent['thread']
     assert second('list_threads')['threads'] == []
     assert 'error' in second('read_thread', thread=thread, expect_error=True)
@@ -212,13 +216,18 @@ def run(home, stack):
                                     (None, 'clarification', 'review-result')]:
         if after is None:
             after = call('send_message', thread=thread, body=expected)['seq']
-        steps = [('resume_agent', dict(name=reviewer)), ('check_inbox', {}),
+        steps = [('open_mailbox', dict(mode='resume', name=reviewer)), ('check_inbox', {}),
                  ('read_thread', dict(thread=thread)), ('mark_as_read', dict(thread=thread, seq=after)),
                  ('check_inbox', {}), ('send_message', dict(thread=thread, body=answer))]
         with ThreadPoolExecutor(1) as pool:
-            job = pool.submit(claude, env, cwd, config, steps)
-            response = call('wait_for_reply', thread=thread, after=after, timeout_ms=20000)
-            replies = job.result()
+            start_wait = time.monotonic()
+            job = pool.submit(call, 'read_thread', thread=thread, after=after, wait_seconds=3600)
+            if delay and answer == 'question':
+                time.sleep(delay)
+                assert not job.done(), '返信前に待機が終了しました'
+            replies = claude(env, cwd, config, steps)
+            response = job.result()
+            print(f'返信待ち {time.monotonic() - start_wait:.1f} 秒')
         assert replies[0]['address'] == target
         assert replies[1]['items'] == [dict(thread=thread, seq=after, sender=sender,
                                             subject='local-test', closed=False)]
@@ -228,7 +237,7 @@ def run(home, stack):
         assert replies[5]['seq'] == response['messages'][0]['seq']
         assert response['messages'][0]['body'] == answer
         print('Codex -> Claude Code -> Codex:', expected, answer)
-    other = claude(env, cwd, config, [('resume_agent', dict(name=observer)), ('check_inbox', {})])
+    other = claude(env, cwd, config, [('open_mailbox', dict(mode='resume', name=observer)), ('check_inbox', {})])
     assert other[0]['address'] == next(a['address'] for a in agents if a['name'] == observer)
     assert other[1]['items'] == []
     assert call('close_thread', thread=thread)['closed']
@@ -237,7 +246,7 @@ def run(home, stack):
     assert [m['sender'] for m in history['messages']] == [sender, target, sender, target]
     assert [m['body'] for m in history['messages']] == [
         'review-request', 'question', 'clarification', 'review-result']
-    another = call('create_thread', to=target, subject='separate', body='new-request')
+    another = call('send_message', to=target, subject='separate', body='new-request')
     assert another['thread'] != thread
     assert call('read_thread', thread=thread) == history
     assert call('close_thread', thread=another['thread'])['closed']
@@ -260,14 +269,14 @@ def run(home, stack):
 
     stack.callback(stop_replacement)
     restored = claude(env, cwd, config, [
-        ('resume_agent', dict(name=reviewer)), ('whoami', {}),
+        ('open_mailbox', dict(mode='resume', name=reviewer)), ('whoami', {}),
         ('read_thread', dict(thread=thread))], before_step=stop_original)
     assert hub.poll() is not None and json.loads(record.read_text())['pid'] != hub.pid
     assert restored[0]['address'] == restored[1]['address'] == target
     assert restored[2]['messages'] == history['messages']
     assert call('whoami')['address'] == sender
     assert call('read_thread', thread=thread) == history
-    assert [a['address'] for a in call('list_approvals')['approvals']] == [target]
+    assert [a['address'] for a in call('list_agents', approved_only=True)['agents']] == [target]
     assert second('whoami')['address'] == second_address
     assert 'error' in second('read_thread', thread=thread, expect_error=True)
     print('OK: Claude Code and Codex recovered their own mailboxes and history')
@@ -275,6 +284,9 @@ def run(home, stack):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--slow-reply', action='store_true', help='最初の返信を65秒遅らせる')
+    args = parser.parse_args()
     (ROOT / '.temp').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / '.temp') as tmp, ExitStack() as stack:
-        run(Path(tmp), stack)
+        run(Path(tmp), stack, 65 if args.slow_reply else 0)

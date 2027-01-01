@@ -79,7 +79,7 @@ def run(home, stack):
     request('initialize', dict(protocolVersion='2025-11-25', capabilities={},
                                clientInfo=dict(name='probe', version='1')), 1)
     request('notifications/initialized', {})
-    me = tool('register_agent', dict(name='test@codex#1'), 2)['address']
+    me = tool('open_mailbox', dict(mode='register', name='test@codex#1'), 2)['address']
     conn = stack.enter_context(closing(sqlite3.connect(db)))
     with conn:
         conn.execute("INSERT INTO agents VALUES('b','other','placeholder')")
