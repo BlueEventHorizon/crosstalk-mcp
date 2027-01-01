@@ -185,7 +185,7 @@ def run(home, stack, delay=0):
     config = json.dumps({'mcpServers': {'crosstalk': dict(command=str(BIN), args=args)}})
     (codex_home / 'config.toml').write_text(
         f'[mcp_servers.crosstalk]\ncommand = {json.dumps(str(BIN))}\nargs = {json.dumps(args)}\n'
-        + ('tool_timeout_sec = 3700\n' if delay else ''))
+        + ('tool_timeout_sec = 86500\n' if delay else ''))
     conversation = codex(stack, env, cwd, delay)
     call = conversation()
     assert not call('whoami')['registered']
@@ -221,7 +221,8 @@ def run(home, stack, delay=0):
                  ('check_inbox', {}), ('send_message', dict(thread=thread, body=answer))]
         with ThreadPoolExecutor(1) as pool:
             start_wait = time.monotonic()
-            job = pool.submit(call, 'read_thread', thread=thread, after=after, wait_seconds=3600)
+            job = pool.submit(call, 'read_thread', thread=thread, after=after,
+                              wait_seconds=86400 if delay else 3600)
             if delay and answer == 'question':
                 time.sleep(delay)
                 assert not job.done(), '返信前に待機が終了しました'
